@@ -27,6 +27,8 @@ class AuthorizedApiConnector(
     private val urlValidator: SourceUrlValidator = SourceUrlValidator()
 ) : PlatformConnector {
 
+    private val safeBaseClient = safeBaseClient.newBuilder().dns(urlValidator.safeDns()).build()
+
     override val supportedMethods: List<IntegrationMethod> = listOf(
         IntegrationMethod.AUTHORIZED_API,
         IntegrationMethod.CUSTOM_PERMITTED_SOURCE
@@ -104,7 +106,7 @@ class AuthorizedApiConnector(
         }
 
         val timeoutSec = config.connectTimeoutSec.coerceIn(3, 30).toLong()
-        val client = baseClient.newBuilder()
+        val client = safeBaseClient.newBuilder()
             .connectTimeout(timeoutSec, TimeUnit.SECONDS)
             .readTimeout(timeoutSec, TimeUnit.SECONDS)
             .build()
@@ -415,7 +417,7 @@ class AuthorizedApiConnector(
 
     private fun probeWebsiteHead(url: String, timeoutSec: Int): Boolean {
         return try {
-            val c = baseClient.newBuilder()
+            val c = safeBaseClient.newBuilder()
                 .connectTimeout(timeoutSec.coerceIn(3, 15).toLong(), TimeUnit.SECONDS)
                 .readTimeout(timeoutSec.coerceIn(3, 15).toLong(), TimeUnit.SECONDS)
                 .build()
