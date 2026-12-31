@@ -207,7 +207,7 @@ class PlatformConnectorTesterTest {
     fun `permitted web connector extracts SportsEvent JSON-LD, hashes content, and respects CAPTCHA`() = runBlocking {
         val jsonLdHtml = """
             <html><head><script type="application/ld+json">
-            {"@type":"SportsEvent","name":"Madrid White vs Munich Red","homeTeam":"Madrid White","awayTeam":"Munich Red"}
+            {"@type":"SportsEvent","name":"Virtual Football: Madrid White vs Munich Red","eventType":"virtual football","homeTeam":"Madrid White","awayTeam":"Munich Red"}
             </script></head><body>Virtual Match</body></html>
         """.trimIndent()
         val captchaHtml = """<html><body><div id="cf-chl-widget">Please verify captcha challenge-platform</div></body></html>"""
