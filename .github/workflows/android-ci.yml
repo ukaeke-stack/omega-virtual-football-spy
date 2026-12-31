@@ -43,7 +43,7 @@ jobs:
 
       - name: Install required Android SDK packages
         run: |
-          yes | sdkmanager --licenses
+          yes | sdkmanager --licenses || true
           sdkmanager --install "platforms;android-37" "build-tools;36.0.0"
 
       - name: Set up Gradle
