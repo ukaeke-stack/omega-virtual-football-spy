@@ -338,7 +338,7 @@ class PermittedWebObservationConnector(
         }
 
         // Normalized structural fingerprint for source-change detection
-        val normalizedStructure = html.replace(Regex("\\s+"), " ").take(32_000)
+        val normalizedStructure = html.replace(Regex("\s+"), " ").take(32_000)
         val hash = sha256Hex(normalizedStructure)
         val changed = previousContentHash != null && previousContentHash != hash
 
@@ -441,8 +441,8 @@ class PermittedWebObservationConnector(
     }
 
     private fun collectExplicitlyMarkedVirtualCards(html: String, target: JSONArray) {
-        val openingTag = Regex("""<([a-z][a-z0-9:-]*)\\b[^>]*data-omega-virtual-event\\s*=\\s*["'](?:true|1)["'][^>]*>""", RegexOption.IGNORE_CASE)
-        val attribute = Regex("""([a-zA-Z_:][a-zA-Z0-9:._-]*)\\s*=\\s*["']([^"']*)["']""")
+        val openingTag = Regex("""<([a-z][a-z0-9:-]*)\b[^>]*data-omega-virtual-event\s*=\s*["'](?:true|1)["'][^>]*>""", RegexOption.IGNORE_CASE)
+        val attribute = Regex("""([a-zA-Z_:][a-zA-Z0-9:._-]*)\s*=\s*["']([^"']*)["']""")
         openingTag.findAll(html).forEach { match ->
             val attrs = attribute.findAll(match.value).associate {
                 it.groupValues[1].lowercase() to decodeHtmlAttribute(it.groupValues[2])
