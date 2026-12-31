@@ -3,6 +3,8 @@ package com.example.data.security
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.URI
+import java.net.UnknownHostException
+import okhttp3.Dns
 
 data class UrlValidationResult(
     val isValid: Boolean,
@@ -107,9 +109,10 @@ class SourceUrlValidator(
         // Check ALL resolved DNS records to prevent multi-A / DNS rebinding internal targets
         return try {
             val addresses = InetAddress.getAllByName(literal)
-            addresses.any { isDisallowedAddress(it) }
+            addresses.isEmpty() || addresses.any { isDisallowedAddress(it) }
         } catch (_: Exception) {
-            false
+            // Fail closed: a hostname that cannot be resolved cannot be proven public.
+            true
         }
     }
 
@@ -131,20 +134,15 @@ class SourceUrlValidator(
     }
 
     private fun isDisallowedIpv6Literal(literal: String): Boolean {
-        val lower = literal.lowercase()
-        if (!lower.contains(':')) return false
-        if (lower == "::1" || lower == "::") return true
-        if (lower.startsWith("fc") || lower.startsWith("fd")) return true // Unique Local fc00::/7
-        if (lower.startsWith("fe8") || lower.startsWith("fe9") || lower.startsWith("fea") || lower.startsWith("feb")) return true // Link-local fe80::/10
-        if (lower.startsWith("ff")) return true // Multicast ff00::/8
-        if (lower.startsWith("::ffff:")) {
-            val mapped = lower.removePrefix("::ffff:")
-            if (isDisallowedIpv4Literal(mapped)) return true
+        if (!literal.contains(':')) return false
+        return try {
+            isDisallowedAddress(InetAddress.getByName(literal))
+        } catch (_: Exception) {
+            true
         }
-        return false
     }
 
-    private fun isDisallowedAddress(addr: InetAddress): Boolean {
+    internal fun isDisallowedAddress(addr: InetAddress): Boolean {
         if (addr.isLoopbackAddress ||
             addr.isLinkLocalAddress ||
             addr.isSiteLocalAddress ||
@@ -166,6 +164,12 @@ class SourceUrlValidator(
         } else if (bytes.size == 16) {
             val b0 = bytes[0].toInt() and 0xFF
             val b1 = bytes[1].toInt() and 0xFF
+            // Only globally routable IPv6 unicast space (2000::/3) is accepted.
+            if ((b0 and 0xE0) != 0x20) return true
+            if (b0 == 0x20 && b1 == 0x01 &&
+                (bytes[2].toInt() and 0xFF) == 0x0D &&
+                (bytes[3].toInt() and 0xFF) == 0xB8
+            ) return true // Documentation prefix 2001:db8::/32
             if ((b0 and 0xFE) == 0xFC) return true // fc00::/7 ULA
             if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true // fe80::/10
             // IPv4-mapped IPv6 ::ffff:a.b.c.d
@@ -182,6 +186,26 @@ class SourceUrlValidator(
             }
         }
         return addr is Inet4Address && addr.hostAddress == "169.254.169.254"
+    }
+
+
+    /**
+     * Enforces the public-address policy at the actual OkHttp DNS lookup.
+     * This closes the gap between validating a URL and the later socket connection.
+     * Mixed public/private DNS answers and lookup failures are rejected.
+     */
+    fun safeDns(): Dns = Dns { hostname ->
+        val addresses = try {
+            InetAddress.getAllByName(hostname).toList()
+        } catch (error: Exception) {
+            throw UnknownHostException("Unable to verify public DNS destination for $hostname").apply {
+                initCause(error)
+            }
+        }
+        if (addresses.isEmpty() || addresses.any(::isDisallowedAddress)) {
+            throw UnknownHostException("DNS destination for $hostname includes a non-public address.")
+        }
+        addresses
     }
 
     companion object {
