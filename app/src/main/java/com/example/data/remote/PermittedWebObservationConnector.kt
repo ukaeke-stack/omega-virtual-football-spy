@@ -353,8 +353,9 @@ class PermittedWebObservationConnector(
         // Explicitly marked public-page event cards are a second supported format.
         // We do not infer virtual events from arbitrary team names or page text.
         collectExplicitlyMarkedVirtualCards(html, extractedObjects)
+        val deduplicatedObjects = deduplicateEvents(extractedObjects)
 
-        val extractedMatches = extractedObjects.length()
+        val extractedMatches = deduplicatedObjects.length()
 
         return if (extractedMatches > 0) {
             AcquisitionCheckResult(
@@ -370,7 +371,7 @@ class PermittedWebObservationConnector(
                 sourceChanged = changed,
                 extractedItemCount = extractedMatches,
                 message = "$platformName DATA VERIFIED: extracted $extractedMatches permitted structured SportsEvent record(s)${if (changed) " [Source changed]" else ""}.",
-                rawPayload = JSONObject().put("sportsEvents", extractedObjects).toString(),
+                rawPayload = JSONObject().put("sportsEvents", deduplicatedObjects).toString(),
                 sourceReference = sourceUrl
             )
         } else {
@@ -391,6 +392,22 @@ class PermittedWebObservationConnector(
                 sourceReference = sourceUrl
             )
         }
+    }
+
+    private fun deduplicateEvents(input: JSONArray): JSONArray {
+        val output = JSONArray()
+        val seen = HashSet<String>()
+        for (i in 0 until input.length()) {
+            val event = input.optJSONObject(i) ?: continue
+            val identity = event.optString("identifier").takeIf { it.isNotBlank() }
+                ?: listOf(
+                    event.optString("homeTeam"),
+                    event.optString("awayTeam"),
+                    event.optString("startDate")
+                ).joinToString("|").lowercase()
+            if (seen.add(identity)) output.put(event)
+        }
+        return output
     }
 
     private fun collectSportsEventsFromJsonLd(rawJson: String, target: JSONArray) {
