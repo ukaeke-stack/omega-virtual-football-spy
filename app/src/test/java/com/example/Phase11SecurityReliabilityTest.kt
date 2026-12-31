@@ -77,6 +77,20 @@ class Phase11SecurityReliabilityTest {
             blockedLocalhost = true
         }
         assertTrue("OkHttp DNS policy must reject loopback answers", blockedLocalhost)
+
+        val mixedDns = object : okhttp3.Dns {
+            override fun lookup(hostname: String): List<java.net.InetAddress> = listOf(
+                java.net.InetAddress.getByName("93.184.216.34"),
+                java.net.InetAddress.getByName("127.0.0.1")
+            )
+        }
+        var blockedMixedAnswer = false
+        try {
+            validator.safeDns(mixedDns).lookup("mixed.example")
+        } catch (_: java.net.UnknownHostException) {
+            blockedMixedAnswer = true
+        }
+        assertTrue("Mixed public/private DNS answers must be rejected", blockedMixedAnswer)
     }
 
     private suspend fun seedBasics(db: OmegaDatabase) {
