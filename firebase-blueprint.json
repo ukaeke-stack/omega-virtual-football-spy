@@ -1,0 +1,151 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated intelligence platform user profile and backend-enforced RBAC role.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID" },
+        "email": { "type": "string", "description": "Verified Google account email" },
+        "displayName": { "type": "string", "description": "Operator display name" },
+        "role": {
+          "type": "string",
+          "enum": ["SUPER_ADMINISTRATOR", "ADMINISTRATOR", "ANALYST", "READ_ONLY"],
+          "description": "Backend-enforced role"
+        },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update" }
+      },
+      "required": ["userId", "email", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "AdminRegistryEntry": {
+      "title": "AdminRegistryEntry",
+      "description": "Trusted administrator grant document verified by security rules.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Target admin UID" },
+        "email": { "type": "string", "description": "Admin email" },
+        "role": { "type": "string", "enum": ["SUPER_ADMINISTRATOR", "ADMINISTRATOR"] },
+        "grantedBy": { "type": "string", "description": "Granting admin UID" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "email", "role", "grantedBy", "createdAt"]
+    },
+    "PlatformSource": {
+      "title": "PlatformSource",
+      "description": "Registered virtual football platform source metadata and honest connection state.",
+      "type": "object",
+      "properties": {
+        "platformId": { "type": "string" },
+        "name": { "type": "string" },
+        "connectionStatus": { "type": "string" },
+        "integrationType": { "type": "string" },
+        "endpointUrl": { "type": "string" },
+        "monitoringEnabled": { "type": "boolean" },
+        "monitoringStatus": { "type": "string" },
+        "dataAvailability": { "type": "string" },
+        "dataQualityScore": { "type": "integer" },
+        "eventsObservedCount": { "type": "integer" },
+        "latestError": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "platformId",
+        "name",
+        "connectionStatus",
+        "integrationType",
+        "monitoringEnabled",
+        "dataAvailability",
+        "eventsObservedCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CommandRecord": {
+      "title": "CommandRecord",
+      "description": "Immutable Command Centre instruction record, interpretation, evidence refs, and limitations.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "rawCommand": { "type": "string" },
+        "interpretedIntent": { "type": "string" },
+        "targetPlatform": { "type": "string" },
+        "targetCategory": { "type": "string" },
+        "targetTimeframe": { "type": "string" },
+        "executionStatus": { "type": "string" },
+        "resultSummary": { "type": "string" },
+        "limitations": { "type": "string" },
+        "evidenceRefs": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "rawCommand",
+        "interpretedIntent",
+        "targetPlatform",
+        "targetCategory",
+        "targetTimeframe",
+        "executionStatus",
+        "resultSummary",
+        "limitations",
+        "createdAt"
+      ]
+    },
+    "SettingEntry": {
+      "title": "SettingEntry",
+      "description": "Non-secret general, observation, and data configuration setting.",
+      "type": "object",
+      "properties": {
+        "settingKey": { "type": "string" },
+        "settingValue": { "type": "string" },
+        "section": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["settingKey", "settingValue", "section", "createdAt", "updatedAt"]
+    },
+    "AuditLogEntry": {
+      "title": "AuditLogEntry",
+      "description": "Append-only security and operational audit record.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string" },
+        "actorRole": { "type": "string" },
+        "action": { "type": "string" },
+        "targetType": { "type": "string" },
+        "targetId": { "type": "string" },
+        "outcome": { "type": "string" },
+        "details": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorUid", "actorRole", "action", "targetType", "targetId", "outcome", "details", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Operator profile and backend-enforced RBAC role."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRegistryEntry" },
+      "description": "Trusted admin registry checked by security rules."
+    },
+    "/users/{userId}/platforms/{platformId}": {
+      "schema": { "$ref": "#/entities/PlatformSource" },
+      "description": "User-scoped platform source registry synced with local Room."
+    },
+    "/users/{userId}/commands/{commandId}": {
+      "schema": { "$ref": "#/entities/CommandRecord" },
+      "description": "Immutable Command Centre execution history."
+    },
+    "/users/{userId}/settings/{settingKey}": {
+      "schema": { "$ref": "#/entities/SettingEntry" },
+      "description": "User-scoped workstation settings (never stores secrets)."
+    },
+    "/users/{userId}/audit_logs/{auditId}": {
+      "schema": { "$ref": "#/entities/AuditLogEntry" },
+      "description": "Append-only security and activity audit records."
+    }
+  }
+}

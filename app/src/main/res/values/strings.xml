@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">Omega Spy</string>
+    <string name="brand_title">OMEGA VIRTUAL FOOTBALL SPY</string>
+    <string name="brand_subtitle">Autonomous Observation &amp; Pattern Intelligence</string>
+    <string name="phase_badge">PHASE 12 · FINAL RELEASE</string>
+    <string name="command_placeholder">Enter an instruction for OMEGA...</string>
+    <string name="sign_in_google">Sign in with Google</string>
+    <string name="sign_out">Sign Out</string>
+    <string name="non_bookmaker_charter">Intelligence &amp; Observation Only · Not a Bookmaker · No Bets or Predictions</string>
+</resources>

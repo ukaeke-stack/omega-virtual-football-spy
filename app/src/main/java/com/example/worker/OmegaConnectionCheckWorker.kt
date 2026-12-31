@@ -1,0 +1,351 @@
+package com.example.worker
+
+import android.content.Context
+import androidx.work.CoroutineWorker
+import androidx.work.WorkerParameters
+import com.example.data.local.AcquisitionTaskHistoryEntity
+import com.example.data.local.ConnectionTestHistoryEntity
+import com.example.data.local.OmegaDatabase
+import com.example.data.local.SourceConfigEntity
+import com.example.data.local.SourceDiagnosticEntity
+import com.example.data.local.SystemActivityEntity
+import com.example.data.model.AcquisitionTaskStatus
+import com.example.data.model.ActivitySeverity
+import com.example.data.model.AuthScheme
+import com.example.data.model.IntegrationMethod
+import com.example.data.model.ObservationSessionStatus
+import com.example.data.model.PlatformConnectionStatus
+import com.example.data.model.VirtualCategory
+import com.example.data.phase3.EventProcessingPipeline
+import com.example.data.remote.AcquisitionCheckResult
+import com.example.data.remote.PlatformConnectorTester
+import com.example.data.security.OmegaCredentialVault
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+class OmegaConnectionCheckWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        val platformId = inputData.getString(KEY_PLATFORM_ID)?.takeIf { it.isNotBlank() }
+            ?: return Result.failure()
+        val sessionId = inputData.getString(KEY_SESSION_ID)?.takeIf { it.isNotBlank() }
+        val triggerType = inputData.getString(KEY_TRIGGER_TYPE)?.takeIf { it.isNotBlank() } ?: "ONE_TIME"
+        val verifyData = inputData.getBoolean(KEY_VERIFY_DATA, true)
+        val uniqueWorkName = inputData.getString(KEY_UNIQUE_WORK_NAME)
+            ?.takeIf { it.isNotBlank() }
+            ?: if (triggerType == "PERIODIC") "omega_periodic_$platformId" else "omega_once_$platformId"
+
+        val db = OmegaDatabase.getInstance(applicationContext)
+        val platform = db.platformDao().getById(platformId) ?: return Result.failure()
+        val now = System.currentTimeMillis()
+
+        if (!platform.isEnabled) {
+            db.acquisitionTaskHistoryDao().upsert(
+                AcquisitionTaskHistoryEntity(
+                    taskId = "task-${UUID.randomUUID().toString().take(10)}",
+                    workRequestId = id.toString(),
+                    uniqueWorkName = uniqueWorkName,
+                    platformId = platformId,
+                    sessionId = sessionId,
+                    triggerType = triggerType,
+                    taskStatus = AcquisitionTaskStatus.CANCELLED.name,
+                    attemptCount = runAttemptCount + 1,
+                    executionSummary = "Skipped ${platform.name}: source disabled by operator.",
+                    scheduledAtMs = now,
+                    completedAtMs = now
+                )
+            )
+            return Result.success()
+        }
+
+        val session = if (sessionId != null) db.observationSessionDao().getById(sessionId) else null
+        if (session != null && session.sessionStatus == ObservationSessionStatus.PAUSED.name) {
+            db.acquisitionTaskHistoryDao().upsert(
+                AcquisitionTaskHistoryEntity(
+                    taskId = "task-${UUID.randomUUID().toString().take(10)}",
+                    workRequestId = id.toString(),
+                    uniqueWorkName = uniqueWorkName,
+                    platformId = platformId,
+                    sessionId = sessionId,
+                    triggerType = triggerType,
+                    taskStatus = AcquisitionTaskStatus.SUCCEEDED.name,
+                    attemptCount = runAttemptCount + 1,
+                    executionSummary = "Skipped ${platform.name} check because observation session ${session.sessionId} is PAUSED.",
+                    scheduledAtMs = now,
+                    completedAtMs = now
+                )
+            )
+            return Result.success()
+        }
+        if (session != null &&
+            (session.sessionStatus == ObservationSessionStatus.COMPLETED.name ||
+                session.sessionStatus == ObservationSessionStatus.CANCELLED.name)
+        ) {
+            return Result.success()
+        }
+
+        val config = db.sourceConfigDao().getByPlatformId(platformId) ?: SourceConfigEntity(
+            platformId = platform.platformId,
+            platformCategory = platform.platformCategory,
+            integrationMethod = IntegrationMethod.fromRaw(platform.integrationType).id,
+            apiEndpointUrl = platform.endpointUrl
+        )
+        val vault = OmegaCredentialVault(applicationContext)
+        val authScheme = AuthScheme.fromRaw(config.authScheme)
+        val alias = config.credentialAlias.ifBlank { "cred_${platform.platformId}" }
+        val authHeader = vault.buildAuthHeader(alias, authScheme, config.authHeaderName)
+
+        val previousHash = db.connectionTestHistoryDao().getLatestForPlatform(platformId)?.contentHash
+        val tester = connectorTesterOverride ?: PlatformConnectorTester()
+        val effectiveVerifyData = verifyData && shouldVerifyData(config)
+
+        val outcome = try {
+            tester.executeAcquisitionCheck(
+                platform = platform,
+                config = config,
+                verifyData = effectiveVerifyData,
+                authHeader = authHeader,
+                previousContentHash = previousHash
+            )
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        }
+
+        if (isStopped) {
+            return Result.success()
+        }
+
+        persistCheckOutcome(
+            db = db,
+            platformId = platformId,
+            config = config,
+            outcome = outcome,
+            verifyData = effectiveVerifyData,
+            sessionId = sessionId,
+            triggerType = triggerType,
+            uniqueWorkName = uniqueWorkName,
+            workId = id.toString(),
+            attemptNumber = runAttemptCount + 1
+        )
+
+        val isTransient = outcome.resultingStatus == PlatformConnectionStatus.TEMPORARILY_UNAVAILABLE ||
+            (outcome.resultingStatus == PlatformConnectionStatus.ERROR &&
+                outcome.failureReason?.contains("IOException", ignoreCase = true) == true)
+
+        val maxRetries = config.retryLimit.coerceIn(0, 5)
+        return when {
+            isTransient && runAttemptCount < maxRetries -> Result.retry()
+            outcome.resultingStatus == PlatformConnectionStatus.ERROR ||
+                outcome.resultingStatus == PlatformConnectionStatus.DISCONNECTED ||
+                isTransient -> Result.failure()
+            else -> Result.success()
+        }
+    }
+
+    private suspend fun persistCheckOutcome(
+        db: OmegaDatabase,
+        platformId: String,
+        config: SourceConfigEntity,
+        outcome: AcquisitionCheckResult,
+        verifyData: Boolean,
+        sessionId: String?,
+        triggerType: String,
+        uniqueWorkName: String,
+        workId: String,
+        attemptNumber: Int
+    ) {
+        val now = System.currentTimeMillis()
+        val platform = db.platformDao().getById(platformId) ?: return
+        val method = IntegrationMethod.fromRaw(config.integrationMethod.ifBlank { platform.integrationType })
+        val isDataVerified = outcome.resultingStatus == PlatformConnectionStatus.DATA_VERIFIED
+        val isReachable = outcome.websiteReachable || outcome.endpointReachable
+
+        db.connectionTestHistoryDao().insert(
+            ConnectionTestHistoryEntity(
+                testId = "test-${UUID.randomUUID().toString().take(10)}",
+                platformId = platformId,
+                testedMethod = method.id,
+                resultingStatus = outcome.resultingStatus.name,
+                websiteReachable = outcome.websiteReachable,
+                endpointReachable = outcome.endpointReachable,
+                authSucceeded = outcome.authSucceeded,
+                relevantDataRetrieved = outcome.relevantDataRetrieved,
+                validationPassed = outcome.validationPassed,
+                httpCode = outcome.httpCode,
+                latencyMs = outcome.latencyMs,
+                contentHash = outcome.contentHash,
+                extractedSampleCount = outcome.extractedItemCount,
+                summaryMessage = OmegaCredentialVault.redactForLogs(outcome.message),
+                failureReason = outcome.failureReason?.let { OmegaCredentialVault.redactForLogs(it) },
+                testedAtMs = now
+            )
+        )
+
+        val recentTests = db.connectionTestHistoryDao().getRecentForPlatform(platformId, 10)
+        val reliability = if (recentTests.isEmpty()) 0 else {
+            val weighted = recentTests.sumOf { t ->
+                when (PlatformConnectionStatus.fromRaw(t.resultingStatus)) {
+                    PlatformConnectionStatus.DATA_VERIFIED -> 100
+                    PlatformConnectionStatus.HTTP_REACHABLE -> 45
+                    PlatformConnectionStatus.TEMPORARILY_UNAVAILABLE -> 25
+                    else -> 0
+                }
+            }
+            (weighted / recentTests.size).coerceIn(0, 100)
+        }
+
+        val updatedErrorHistory = if (!isDataVerified) {
+            val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(now))
+            val entry = "[$ts] [${outcome.resultingStatus.name}] ${outcome.message}"
+            if (platform.errorHistory.isBlank()) entry else "$entry\n${platform.errorHistory}".take(2000)
+        } else {
+            platform.errorHistory
+        }
+
+        val updatedAvailability = when {
+            isDataVerified -> "VERIFIED_DATA_FEED"
+            outcome.resultingStatus == PlatformConnectionStatus.HTTP_REACHABLE -> "HTTP_REACHABLE_DATA_UNVERIFIED"
+            outcome.resultingStatus == PlatformConnectionStatus.AUTHENTICATION_REQUIRED -> "AUTH_REQUIRED"
+            outcome.resultingStatus == PlatformConnectionStatus.ACCESS_RESTRICTED -> "ACCESS_RESTRICTED"
+            method == IntegrationMethod.MANUAL_IMPORT && platform.lastSuccessfulObservationMs == null -> "MANUAL_IMPORT_READY"
+            else -> "UNAVAILABLE_OR_ERROR"
+        }
+
+        db.platformDao().upsert(
+            platform.copy(
+                connectionStatus = outcome.resultingStatus.name,
+                lastReachabilityCheckMs = if (isReachable) now else platform.lastReachabilityCheckMs,
+                lastAttemptedObservationMs = now,
+                lastSuccessfulObservationMs = if (isDataVerified) now else platform.lastSuccessfulObservationMs,
+                latestError = if (isDataVerified) null else outcome.failureReason ?: outcome.message.take(240),
+                errorHistory = updatedErrorHistory,
+                dataAvailability = updatedAvailability,
+                dataQualityScore = if (outcome.validationPassed) 100 else if (isReachable) 35 else 0,
+                reliabilityScore = reliability,
+                updatedAtMs = now
+            )
+        )
+
+        val activeSession = if (sessionId != null) {
+            db.observationSessionDao().getById(sessionId)
+        } else {
+            db.observationSessionDao().getOpenSessionForPlatform(platformId)
+        }
+
+        val phase3Note = if (verifyData && isDataVerified && !outcome.rawPayload.isNullOrBlank()) {
+            val proc = EventProcessingPipeline(db).processAcquiredPayload(
+                platformId = platformId,
+                acquisitionMethod = method.id,
+                rawPayload = outcome.rawPayload,
+                sourceReference = outcome.sourceReference ?: config.apiEndpointUrl.ifBlank { config.websiteUrl },
+                defaultCategoryId = activeSession?.categoryId ?: VirtualCategory.SCHEDULED_VIRTUAL.id,
+                observedAtMs = now
+            )
+            " | Phase 3 normalized ${proc.recordsNormalized}/${proc.recordsReceived} (${proc.recordsVerified} verified, ${proc.recordsDuplicated} dup)"
+        } else {
+            ""
+        }
+
+        db.sourceDiagnosticDao().insert(
+            SourceDiagnosticEntity(
+                diagnosticId = "diag-${UUID.randomUUID().toString().take(10)}",
+                platformId = platformId,
+                diagnosticType = if (verifyData) "WORKER_DATA_CHECK" else "WORKER_REACHABILITY",
+                severity = when {
+                    isDataVerified -> ActivitySeverity.SUCCESS.name
+                    isReachable -> ActivitySeverity.INFO.name
+                    else -> ActivitySeverity.WARNING.name
+                },
+                httpCode = outcome.httpCode,
+                latencyMs = outcome.latencyMs,
+                payloadFingerprint = outcome.contentHash,
+                message = outcome.message + phase3Note,
+                createdAtMs = now
+            )
+        )
+
+        if (sessionId != null) {
+            val session = db.observationSessionDao().getById(sessionId)
+            if (session != null && session.sessionStatus == ObservationSessionStatus.ACTIVE.name) {
+                val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(now))
+                val historyLine = "[$ts] ${outcome.resultingStatus.name}: ${outcome.message}"
+                val newHistory = if (session.executionHistory.isBlank()) historyLine
+                else "$historyLine\n${session.executionHistory}".take(2500)
+                db.observationSessionDao().upsert(
+                    session.copy(
+                        lastActivity = outcome.message.take(240),
+                        lastSuccessfulCheckMs = if (isDataVerified || isReachable) now else session.lastSuccessfulCheckMs,
+                        errorInfo = if (isDataVerified || outcome.resultingStatus == PlatformConnectionStatus.HTTP_REACHABLE) null else outcome.failureReason ?: outcome.message,
+                        executionHistory = newHistory,
+                        checksExecuted = session.checksExecuted + 1,
+                        verifiedRetrievals = session.verifiedRetrievals + if (isDataVerified) 1 else 0
+                    )
+                )
+            }
+        }
+
+        val isTransient = outcome.resultingStatus == PlatformConnectionStatus.TEMPORARILY_UNAVAILABLE ||
+            (outcome.resultingStatus == PlatformConnectionStatus.ERROR &&
+                outcome.failureReason?.contains("IOException", ignoreCase = true) == true)
+        val taskStatus = when {
+            isTransient && attemptNumber <= config.retryLimit.coerceIn(0, 5) -> AcquisitionTaskStatus.RETRY_SCHEDULED
+            outcome.resultingStatus == PlatformConnectionStatus.ERROR ||
+                outcome.resultingStatus == PlatformConnectionStatus.DISCONNECTED ||
+                isTransient -> AcquisitionTaskStatus.FAILED
+            else -> AcquisitionTaskStatus.SUCCEEDED
+        }
+
+        db.acquisitionTaskHistoryDao().upsert(
+            AcquisitionTaskHistoryEntity(
+                taskId = "task-${UUID.randomUUID().toString().take(10)}",
+                workRequestId = workId,
+                uniqueWorkName = uniqueWorkName,
+                platformId = platformId,
+                sessionId = sessionId,
+                triggerType = triggerType,
+                taskStatus = taskStatus.name,
+                attemptCount = attemptNumber,
+                executionSummary = OmegaCredentialVault.redactForLogs(outcome.message),
+                errorMessage = outcome.failureReason?.let { OmegaCredentialVault.redactForLogs(it) },
+                scheduledAtMs = now,
+                completedAtMs = if (taskStatus == AcquisitionTaskStatus.RETRY_SCHEDULED) null else now
+            )
+        )
+
+        db.systemActivityDao().insert(
+            SystemActivityEntity(
+                activityId = "act-${UUID.randomUUID().toString().take(8)}",
+                activityType = "ACQUISITION_TASK_${taskStatus.name}",
+                platformId = platformId,
+                summary = "${platform.name} ($triggerType): ${outcome.message}",
+                severity = if (isDataVerified) ActivitySeverity.SUCCESS.name else if (isReachable) ActivitySeverity.INFO.name else ActivitySeverity.WARNING.name,
+                createdAtMs = now
+            )
+        )
+    }
+
+    private fun shouldVerifyData(config: SourceConfigEntity): Boolean {
+        return when (IntegrationMethod.fromRaw(config.integrationMethod)) {
+            IntegrationMethod.AUTHORIZED_API,
+            IntegrationMethod.CUSTOM_PERMITTED_SOURCE -> config.apiEndpointUrl.isNotBlank()
+            IntegrationMethod.PERMITTED_WEB_OBSERVATION -> config.allowWebObservation && config.websiteUrl.isNotBlank()
+            IntegrationMethod.MANUAL_IMPORT -> false
+        }
+    }
+
+    companion object {
+        const val KEY_PLATFORM_ID = "platform_id"
+        const val KEY_SESSION_ID = "session_id"
+        const val KEY_TRIGGER_TYPE = "trigger_type"
+        const val KEY_VERIFY_DATA = "verify_data"
+        const val KEY_UNIQUE_WORK_NAME = "unique_work_name"
+
+        @Volatile
+        internal var connectorTesterOverride: PlatformConnectorTester? = null
+    }
+}

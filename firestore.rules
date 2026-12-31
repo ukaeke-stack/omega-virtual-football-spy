@@ -1,0 +1,280 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened global primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn() &&
+        ('email_verified' in request.auth.token) &&
+        request.auth.token.email_verified == true &&
+        ('email' in request.auth.token) &&
+        request.auth.token.email == 'ukaeke@gmail.com';
+    }
+
+    function isSuperAdmin() {
+      return isBootstrappedAdmin() ||
+        (isSignedIn() &&
+         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'SUPER_ADMINISTRATOR');
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() ||
+        (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    // 3. Entity validation helpers
+    function isValidUserProfile(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+        data.email is string && data.email.size() <= 200 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.role in ['SUPER_ADMINISTRATOR', 'ADMINISTRATOR', 'ANALYST', 'READ_ONLY'] &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidAdminEntry(data) {
+      return data.userId is string && isValidId(data.userId) &&
+        data.email is string && data.email.size() <= 200 &&
+        data.role in ['SUPER_ADMINISTRATOR', 'ADMINISTRATOR'] &&
+        data.grantedBy is string && data.grantedBy.size() >= 1 && data.grantedBy.size() <= 128 &&
+        data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidPlatform(data) {
+      return data.platformId is string && isValidId(data.platformId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.connectionStatus in [
+          'CONNECTED', 'DISCONNECTED', 'CONNECTING', 'AUTHENTICATION_REQUIRED',
+          'ACCESS_RESTRICTED', 'TEMPORARILY_UNAVAILABLE', 'ERROR', 'NOT_CONFIGURED', 'UNVERIFIED',
+          'HTTP_REACHABLE', 'DATA_VERIFIED'
+        ] &&
+        data.integrationType is string && data.integrationType.size() >= 1 && data.integrationType.size() <= 80 &&
+        (!('endpointUrl' in data) || (data.endpointUrl is string && data.endpointUrl.size() <= 500)) &&
+        data.monitoringEnabled is bool &&
+        (!('monitoringStatus' in data) || (data.monitoringStatus is string && data.monitoringStatus.size() <= 60)) &&
+        data.dataAvailability is string && data.dataAvailability.size() >= 1 && data.dataAvailability.size() <= 80 &&
+        (!('dataQualityScore' in data) || (data.dataQualityScore is int && data.dataQualityScore >= 0 && data.dataQualityScore <= 100)) &&
+        data.eventsObservedCount is int && data.eventsObservedCount >= 0 &&
+        (!('latestError' in data) || data.latestError == null || (data.latestError is string && data.latestError.size() <= 500)) &&
+        (!('platformCategory' in data) || (data.platformCategory is string && data.platformCategory.size() <= 60)) &&
+        (!('isEnabled' in data) || data.isEnabled is bool) &&
+        (!('reliabilityScore' in data) || (data.reliabilityScore is int && data.reliabilityScore >= 0 && data.reliabilityScore <= 100)) &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidCommand(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+        data.rawCommand is string && data.rawCommand.size() >= 1 && data.rawCommand.size() <= 1000 &&
+        data.interpretedIntent is string && data.interpretedIntent.size() >= 1 && data.interpretedIntent.size() <= 300 &&
+        data.targetPlatform is string && data.targetPlatform.size() >= 1 && data.targetPlatform.size() <= 80 &&
+        data.targetCategory is string && data.targetCategory.size() >= 1 && data.targetCategory.size() <= 80 &&
+        data.targetTimeframe is string && data.targetTimeframe.size() >= 1 && data.targetTimeframe.size() <= 80 &&
+        data.executionStatus in ['EXECUTED', 'PARTIAL_PHASE_1', 'UNSUPPORTED_IN_PHASE_1', 'INVALID'] &&
+        data.resultSummary is string && data.resultSummary.size() >= 1 && data.resultSummary.size() <= 2000 &&
+        data.limitations is string && data.limitations.size() <= 1000 &&
+        (!('evidenceRefs' in data) || (data.evidenceRefs is string && data.evidenceRefs.size() <= 1000)) &&
+        data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidSetting(data) {
+      return data.settingKey is string && data.settingKey.size() >= 1 && data.settingKey.size() <= 100 &&
+        data.settingValue is string && data.settingValue.size() <= 300 &&
+        data.section is string && data.section in ['GENERAL', 'OBSERVATION', 'DATA', 'SECURITY', 'SYSTEM'] &&
+        data.createdAt is timestamp && data.createdAt <= request.time &&
+        data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidAuditLog(data) {
+      return data.actorUid is string && data.actorUid == request.auth.uid &&
+        data.actorRole in ['SUPER_ADMINISTRATOR', 'ADMINISTRATOR', 'ANALYST', 'READ_ONLY'] &&
+        (
+          (isBootstrappedAdmin() && data.actorRole == 'SUPER_ADMINISTRATOR') ||
+          (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+            data.actorRole == get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role) ||
+          (!exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+            data.actorRole == 'READ_ONLY')
+        ) &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 80 &&
+        data.targetType is string && data.targetType.size() >= 1 && data.targetType.size() <= 60 &&
+        data.targetId is string && data.targetId.size() >= 1 && data.targetId.size() <= 128 &&
+        data.outcome is string && data.outcome.size() >= 1 && data.outcome.size() <= 40 &&
+        data.details is string && data.details.size() <= 1000 &&
+        data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    // 4. Collection rules
+    match /admins/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isSignedIn() && isAdmin();
+      allow create, update: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidAdminEntry(incoming()) &&
+        incoming().userId == userId &&
+        incoming().keys().hasAll(['userId', 'email', 'role', 'grantedBy', 'createdAt']) &&
+        incoming().keys().hasOnly(['userId', 'email', 'role', 'grantedBy', 'createdAt']) &&
+        (
+          (isBootstrappedAdmin() && userId == request.auth.uid && incoming().role == 'SUPER_ADMINISTRATOR' && incoming().grantedBy == 'SYSTEM_BOOTSTRAP') ||
+          (isSuperAdmin() && incoming().grantedBy == request.auth.uid && (resource == null || existing().email != 'ukaeke@gmail.com' || incoming().role == 'SUPER_ADMINISTRATOR'))
+        );
+      allow delete: if isSignedIn() &&
+        isValidId(userId) &&
+        isSuperAdmin() &&
+        userId != request.auth.uid &&
+        (resource == null || existing().email != 'ukaeke@gmail.com');
+    }
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isSignedIn() && isAdmin();
+
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        ('email_verified' in request.auth.token) &&
+        request.auth.token.email_verified == true &&
+        ('email' in request.auth.token) &&
+        incoming().email == request.auth.token.email &&
+        isValidUserProfile(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().keys().hasAll(['userId', 'email', 'displayName', 'role', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'email', 'displayName', 'role', 'createdAt', 'updatedAt']) &&
+        (
+          incoming().role == 'READ_ONLY' ||
+          (isBootstrappedAdmin() && incoming().role == 'SUPER_ADMINISTRATOR')
+        );
+
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          (
+            request.auth.uid == userId &&
+            incoming().role == existing().role &&
+            (!('email' in incoming().diff(existing()).affectedKeys()) || (('email_verified' in request.auth.token) && request.auth.token.email_verified == true && ('email' in request.auth.token) && incoming().email == request.auth.token.email)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt'])
+          ) ||
+          (
+            userId != request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt']) &&
+            (existing().email != 'ukaeke@gmail.com' || incoming().role == 'SUPER_ADMINISTRATOR') &&
+            (
+              isSuperAdmin() ||
+              (
+                isAdmin() &&
+                !(existing().role in ['SUPER_ADMINISTRATOR', 'ADMINISTRATOR']) &&
+                incoming().role in ['ANALYST', 'READ_ONLY']
+              )
+            )
+          )
+        );
+
+      allow delete: if false;
+
+      match /platforms/{platformId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(platformId) && (request.auth.uid == userId || isAdmin());
+        allow list: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+        allow create: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(platformId) &&
+          (request.auth.uid == userId || isAdmin()) &&
+          isValidPlatform(incoming()) &&
+          incoming().platformId == platformId &&
+          incoming().keys().hasAll(['platformId', 'name', 'connectionStatus', 'integrationType', 'monitoringEnabled', 'dataAvailability', 'eventsObservedCount', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['platformId', 'name', 'connectionStatus', 'integrationType', 'endpointUrl', 'monitoringEnabled', 'monitoringStatus', 'dataAvailability', 'dataQualityScore', 'eventsObservedCount', 'latestError', 'platformCategory', 'isEnabled', 'reliabilityScore', 'createdAt', 'updatedAt']);
+        allow update: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(platformId) &&
+          (request.auth.uid == userId || isAdmin()) &&
+          isValidPlatform(incoming()) &&
+          incoming().platformId == existing().platformId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'connectionStatus', 'integrationType', 'endpointUrl', 'monitoringEnabled',
+            'monitoringStatus', 'dataAvailability', 'dataQualityScore', 'eventsObservedCount',
+            'latestError', 'platformCategory', 'isEnabled', 'reliabilityScore', 'updatedAt'
+          ]);
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(platformId) && isAdmin();
+      }
+
+      match /commands/{commandId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(commandId) && (request.auth.uid == userId || isAdmin());
+        allow list: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+        allow create: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(commandId) &&
+          request.auth.uid == userId &&
+          isValidCommand(incoming()) &&
+          incoming().keys().hasAll([
+            'userId', 'rawCommand', 'interpretedIntent', 'targetPlatform',
+            'targetCategory', 'targetTimeframe', 'executionStatus',
+            'resultSummary', 'limitations', 'createdAt'
+          ]) &&
+          incoming().keys().hasOnly([
+            'userId', 'rawCommand', 'interpretedIntent', 'targetPlatform',
+            'targetCategory', 'targetTimeframe', 'executionStatus',
+            'resultSummary', 'limitations', 'evidenceRefs', 'createdAt'
+          ]);
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(userId) && isValidId(commandId) && (request.auth.uid == userId || isAdmin());
+      }
+
+      match /settings/{settingKey} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(settingKey) && request.auth.uid == userId;
+        allow list: if isSignedIn() && request.auth.uid == userId;
+        allow create: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(settingKey) &&
+          request.auth.uid == userId &&
+          isValidSetting(incoming()) &&
+          incoming().keys().hasAll(['settingKey', 'settingValue', 'section', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['settingKey', 'settingValue', 'section', 'createdAt', 'updatedAt']);
+        allow update: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(settingKey) &&
+          request.auth.uid == userId &&
+          isValidSetting(incoming()) &&
+          incoming().settingKey == existing().settingKey &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['settingValue', 'section', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /audit_logs/{auditId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(auditId) && (request.auth.uid == userId || isAdmin());
+        allow list: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+        allow create: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(auditId) &&
+          (request.auth.uid == userId || isAdmin()) &&
+          isValidAuditLog(incoming()) &&
+          incoming().keys().hasAll(['actorUid', 'actorRole', 'action', 'targetType', 'targetId', 'outcome', 'details', 'createdAt']) &&
+          incoming().keys().hasOnly(['actorUid', 'actorRole', 'action', 'targetType', 'targetId', 'outcome', 'details', 'createdAt']);
+        allow update, delete: if false;
+      }
+    }
+  }
+}

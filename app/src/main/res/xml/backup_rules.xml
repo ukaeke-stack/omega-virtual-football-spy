@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- Exclude Keystore-bound encrypted credential preferences and private model artifacts -->
+    <exclude domain="sharedpref" path="omega_credential_vault_prefs.xml" />
+    <exclude domain="file" path="omega_models" />
+    <exclude domain="file" path="omega_models/" />
+    <exclude domain="file" path="omega_reports" />
+    <exclude domain="file" path="omega_reports/" />
+</full-backup-content>

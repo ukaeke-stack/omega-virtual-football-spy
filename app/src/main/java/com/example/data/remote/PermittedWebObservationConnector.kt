@@ -1,0 +1,416 @@
+package com.example.data.remote
+
+import com.example.data.local.PlatformEntity
+import com.example.data.local.SourceConfigEntity
+import com.example.data.model.IntegrationMethod
+import com.example.data.model.PlatformConnectionStatus
+import com.example.data.security.OmegaCredentialVault
+import com.example.data.security.SourceUrlValidator
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Permitted website observer for publicly accessible pages.
+ * Strictly respects HTTP 401/403 access controls and anti-bot protections without bypassing them.
+ * Distinguishes ordinary HTML page reachability (HTTP_REACHABLE) from structured SportsEvent / match extraction (DATA_VERIFIED).
+ */
+class PermittedWebObservationConnector(
+    private val baseClient: OkHttpClient = OkHttpClient.Builder()
+        .followRedirects(false)
+        .build(),
+    private val urlValidator: SourceUrlValidator = SourceUrlValidator()
+) : PlatformConnector {
+
+    private val requestWindow = java.util.concurrent.ConcurrentHashMap<String, MutableList<Long>>()
+
+    override val supportedMethods: List<IntegrationMethod> = listOf(
+        IntegrationMethod.PERMITTED_WEB_OBSERVATION
+    )
+
+    override suspend fun executeCheck(
+        platform: PlatformEntity,
+        config: SourceConfigEntity,
+        verifyData: Boolean,
+        authHeader: Pair<String, String>?,
+        previousContentHash: String?
+    ): AcquisitionCheckResult = withContext(Dispatchers.IO) {
+        val targetUrl = config.websiteUrl.trim().ifBlank { platform.endpointUrl.trim() }
+        val validation = urlValidator.validateOptional(targetUrl)
+        if (!validation.isValid) {
+            return@withContext AcquisitionCheckResult(
+                resultingStatus = PlatformConnectionStatus.ERROR,
+                websiteReachable = false,
+                endpointReachable = false,
+                authSucceeded = false,
+                relevantDataRetrieved = false,
+                validationPassed = false,
+                message = validation.errorReason ?: "Invalid website URL.",
+                failureReason = validation.errorReason
+            )
+        }
+        if (validation.normalizedUrl.isEmpty()) {
+            return@withContext AcquisitionCheckResult(
+                resultingStatus = PlatformConnectionStatus.NOT_CONFIGURED,
+                websiteReachable = false,
+                endpointReachable = false,
+                authSucceeded = false,
+                relevantDataRetrieved = false,
+                validationPassed = false,
+                message = "${platform.name} has no public website URL configured for observation.",
+                failureReason = "Website URL not configured"
+            )
+        }
+
+        if (verifyData && !config.allowWebObservation) {
+            return@withContext AcquisitionCheckResult(
+                resultingStatus = PlatformConnectionStatus.HTTP_REACHABLE,
+                websiteReachable = false,
+                endpointReachable = false,
+                authSucceeded = false,
+                relevantDataRetrieved = false,
+                validationPassed = false,
+                message = "Permitted website extraction is disabled in source configuration for ${platform.name}.",
+                failureReason = "allowWebObservation=false"
+            )
+        }
+
+        if (!checkAndRecordRateLimit(platform.platformId, config.rateLimitRpm.coerceIn(1, 60))) {
+            return@withContext AcquisitionCheckResult(
+                resultingStatus = PlatformConnectionStatus.TEMPORARILY_UNAVAILABLE,
+                websiteReachable = false,
+                endpointReachable = false,
+                authSucceeded = false,
+                relevantDataRetrieved = false,
+                validationPassed = false,
+                message = "${platform.name} web observation rate limit (${config.rateLimitRpm} req/min) reached; backoff active.",
+                failureReason = "Client-side rate limit guard triggered"
+            )
+        }
+
+        val timeoutSec = config.connectTimeoutSec.coerceIn(3, 30).toLong()
+        val client = baseClient.newBuilder()
+            .connectTimeout(timeoutSec, TimeUnit.SECONDS)
+            .readTimeout(timeoutSec, TimeUnit.SECONDS)
+            .build()
+
+        val startNs = System.nanoTime()
+        try {
+            val request = Request.Builder()
+                .url(validation.normalizedUrl)
+                .apply { if (verifyData) get() else head() }
+                .header("User-Agent", "OmegaVFS-PermittedObserver/2.0")
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                val latency = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
+                val code = response.code
+                when (code) {
+                    401 -> AcquisitionCheckResult(
+                        resultingStatus = PlatformConnectionStatus.AUTHENTICATION_REQUIRED,
+                        websiteReachable = true,
+                        endpointReachable = true,
+                        authSucceeded = false,
+                        relevantDataRetrieved = false,
+                        validationPassed = false,
+                        httpCode = code,
+                        latencyMs = latency,
+                        message = "${platform.name} public page requires login (HTTP 401); OMEGA never bypasses authentication.",
+                        failureReason = "HTTP 401 Unauthorized"
+                    )
+                    403 -> AcquisitionCheckResult(
+                        resultingStatus = PlatformConnectionStatus.ACCESS_RESTRICTED,
+                        websiteReachable = true,
+                        endpointReachable = true,
+                        authSucceeded = false,
+                        relevantDataRetrieved = false,
+                        validationPassed = false,
+                        httpCode = code,
+                        latencyMs = latency,
+                        message = "${platform.name} returned HTTP 403 (access/anti-bot control respected and never bypassed).",
+                        failureReason = "HTTP 403 Access Restricted"
+                    )
+                    429, in 500..599 -> AcquisitionCheckResult(
+                        resultingStatus = PlatformConnectionStatus.TEMPORARILY_UNAVAILABLE,
+                        websiteReachable = true,
+                        endpointReachable = true,
+                        authSucceeded = false,
+                        relevantDataRetrieved = false,
+                        validationPassed = false,
+                        httpCode = code,
+                        latencyMs = latency,
+                        message = "${platform.name} website temporarily unavailable (HTTP $code).",
+                        failureReason = "HTTP $code"
+                    )
+                    405 -> {
+                        // Retry with GET strictly for reachability/extraction check
+                        executeGetObservation(client, validation.normalizedUrl, platform.name, verifyData, previousContentHash)
+                    }
+                    in 200..299 -> {
+                        if (!verifyData) {
+                            AcquisitionCheckResult(
+                                resultingStatus = PlatformConnectionStatus.HTTP_REACHABLE,
+                                websiteReachable = true,
+                                endpointReachable = false,
+                                authSucceeded = false,
+                                relevantDataRetrieved = false,
+                                validationPassed = false,
+                                httpCode = code,
+                                latencyMs = latency,
+                                message = "${platform.name} website HTTP $code reachable (${latency}ms). Structured virtual football data not extracted."
+                            )
+                        } else {
+                            val html = readBoundedBodyString(response.body)
+                            evaluatePermittedHtml(platform.name, code, latency, html, previousContentHash, validation.normalizedUrl)
+                        }
+                    }
+                    else -> AcquisitionCheckResult(
+                        resultingStatus = PlatformConnectionStatus.ERROR,
+                        websiteReachable = false,
+                        endpointReachable = false,
+                        authSucceeded = false,
+                        relevantDataRetrieved = false,
+                        validationPassed = false,
+                        httpCode = code,
+                        latencyMs = latency,
+                        message = "${platform.name} website probe returned HTTP $code.",
+                        failureReason = "HTTP $code"
+                    )
+                }
+            }
+        } catch (_: UnknownHostException) {
+            AcquisitionCheckResult(
+                resultingStatus = PlatformConnectionStatus.DISCONNECTED,
+                websiteReachable = false,
+                endpointReachable = false,
+                authSucceeded = false,
+                relevantDataRetrieved = false,
+                validationPassed = false,
+                message = "DNS resolution failed for ${platform.name} website.",
+                failureReason = "UnknownHostException"
+            )
+        } catch (_: SocketTimeoutException) {
+            AcquisitionCheckResult(
+                resultingStatus = PlatformConnectionStatus.TEMPORARILY_UNAVAILABLE,
+                websiteReachable = false,
+                endpointReachable = false,
+                authSucceeded = false,
+                relevantDataRetrieved = false,
+                validationPassed = false,
+                message = "Website request timed out (${timeoutSec}s) for ${platform.name}.",
+                failureReason = "SocketTimeoutException"
+            )
+        } catch (e: SSLException) {
+            AcquisitionCheckResult(
+                resultingStatus = PlatformConnectionStatus.ERROR,
+                websiteReachable = false,
+                endpointReachable = false,
+                authSucceeded = false,
+                relevantDataRetrieved = false,
+                validationPassed = false,
+                message = "TLS/SSL failure probing ${platform.name}: ${OmegaCredentialVault.redactForLogs(e.localizedMessage)}",
+                failureReason = "SSLException"
+            )
+        } catch (e: IOException) {
+            AcquisitionCheckResult(
+                resultingStatus = PlatformConnectionStatus.ERROR,
+                websiteReachable = false,
+                endpointReachable = false,
+                authSucceeded = false,
+                relevantDataRetrieved = false,
+                validationPassed = false,
+                message = "Network error probing ${platform.name}: ${OmegaCredentialVault.redactForLogs(e.localizedMessage)}",
+                failureReason = "IOException"
+            )
+        }
+    }
+
+    private fun executeGetObservation(
+        client: OkHttpClient,
+        url: String,
+        platformName: String,
+        verifyData: Boolean,
+        previousContentHash: String?
+    ): AcquisitionCheckResult {
+        val startNs = System.nanoTime()
+        val req = Request.Builder()
+            .url(url)
+            .get()
+            .header("User-Agent", "OmegaVFS-PermittedObserver/2.0")
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val latency = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
+            val code = resp.code
+            if (code !in 200..299) {
+                return AcquisitionCheckResult(
+                    resultingStatus = if (code == 403) PlatformConnectionStatus.ACCESS_RESTRICTED else PlatformConnectionStatus.ERROR,
+                    websiteReachable = code == 401 || code == 403,
+                    endpointReachable = false,
+                    authSucceeded = false,
+                    relevantDataRetrieved = false,
+                    validationPassed = false,
+                    httpCode = code,
+                    latencyMs = latency,
+                    message = "$platformName GET observation returned HTTP $code.",
+                    failureReason = "HTTP $code"
+                )
+            }
+            if (!verifyData) {
+                return AcquisitionCheckResult(
+                    resultingStatus = PlatformConnectionStatus.HTTP_REACHABLE,
+                    websiteReachable = true,
+                    endpointReachable = false,
+                    authSucceeded = false,
+                    relevantDataRetrieved = false,
+                    validationPassed = false,
+                    httpCode = code,
+                    latencyMs = latency,
+                    message = "$platformName website HTTP $code reachable (${latency}ms)."
+                )
+            }
+            val html = readBoundedBodyString(resp.body)
+            return evaluatePermittedHtml(platformName, code, latency, html, previousContentHash, url)
+        }
+    }
+
+    private fun checkAndRecordRateLimit(platformId: String, maxRpm: Int): Boolean {
+        val now = System.currentTimeMillis()
+        val list = requestWindow.getOrPut(platformId) { mutableListOf() }
+        synchronized(list) {
+            list.removeAll { now - it > 60_000L }
+            if (list.size >= maxRpm) return false
+            list.add(now)
+            return true
+        }
+    }
+
+    internal fun evaluatePermittedHtml(
+        platformName: String,
+        httpCode: Int,
+        latencyMs: Long,
+        html: String,
+        previousContentHash: String?,
+        sourceUrl: String? = null
+    ): AcquisitionCheckResult {
+        if (html.isBlank()) {
+            return AcquisitionCheckResult(
+                resultingStatus = PlatformConnectionStatus.HTTP_REACHABLE,
+                websiteReachable = true,
+                endpointReachable = false,
+                authSucceeded = false,
+                relevantDataRetrieved = false,
+                validationPassed = false,
+                httpCode = httpCode,
+                latencyMs = latencyMs,
+                message = "$platformName returned HTTP $httpCode with empty body (no structured match data)."
+            )
+        }
+
+        // Detect CAPTCHA / JS challenge pages explicitly and report honestly
+        val lower = html.lowercase()
+        if (lower.contains("cf-chl") || lower.contains("captcha") || lower.contains("challenge-platform")) {
+            return AcquisitionCheckResult(
+                resultingStatus = PlatformConnectionStatus.ACCESS_RESTRICTED,
+                websiteReachable = true,
+                endpointReachable = false,
+                authSucceeded = false,
+                relevantDataRetrieved = false,
+                validationPassed = false,
+                httpCode = httpCode,
+                latencyMs = latencyMs,
+                message = "$platformName presents an interactive CAPTCHA/anti-bot gate; OMEGA strictly never bypasses security controls.",
+                failureReason = "CAPTCHA/Anti-bot challenge detected"
+            )
+        }
+
+        // Normalized structural fingerprint for source-change detection
+        val normalizedStructure = html.replace(Regex("\\s+"), " ").take(32_000)
+        val hash = sha256Hex(normalizedStructure)
+        val changed = previousContentHash != null && previousContentHash != hash
+
+        // Check permitted JSON-LD <script type="application/ld+json"> SportsEvent blocks or explicit data-omega-virtual blocks
+        val jsonLdRegex = Regex("""<script[^>]*type=["']application/ld\+json["'][^>]*>(.*?)</script>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val extractedObjects = JSONArray()
+        jsonLdRegex.findAll(html).forEach { match ->
+            val block = match.groupValues.getOrNull(1)?.trim().orEmpty()
+            collectSportsEventsFromJsonLd(block, extractedObjects)
+        }
+        val extractedMatches = extractedObjects.length()
+
+        return if (extractedMatches > 0) {
+            AcquisitionCheckResult(
+                resultingStatus = PlatformConnectionStatus.DATA_VERIFIED,
+                websiteReachable = true,
+                endpointReachable = true,
+                authSucceeded = true,
+                relevantDataRetrieved = true,
+                validationPassed = true,
+                httpCode = httpCode,
+                latencyMs = latencyMs,
+                contentHash = hash,
+                sourceChanged = changed,
+                extractedItemCount = extractedMatches,
+                message = "$platformName DATA VERIFIED: extracted $extractedMatches permitted structured SportsEvent record(s)${if (changed) " [Source changed]" else ""}.",
+                rawPayload = JSONObject().put("sportsEvents", extractedObjects).toString(),
+                sourceReference = sourceUrl
+            )
+        } else {
+            AcquisitionCheckResult(
+                resultingStatus = PlatformConnectionStatus.HTTP_REACHABLE,
+                websiteReachable = true,
+                endpointReachable = false,
+                authSucceeded = true,
+                relevantDataRetrieved = false,
+                validationPassed = false,
+                httpCode = httpCode,
+                latencyMs = latencyMs,
+                contentHash = hash,
+                sourceChanged = changed,
+                extractedItemCount = 0,
+                message = "$platformName page is HTTP_REACHABLE (HTTP $httpCode, ${latencyMs}ms${if (changed) ", content hash changed" else ""}), but contains no permitted structured virtual football feed (client-rendered SPA or unsupported markup).",
+                failureReason = "No structured SportsEvent payload exposed in public HTML",
+                sourceReference = sourceUrl
+            )
+        }
+    }
+
+    private fun collectSportsEventsFromJsonLd(rawJson: String, target: JSONArray) {
+        if (rawJson.isBlank()) return
+        try {
+            when {
+                rawJson.startsWith("[") -> collectEventsInArray(JSONArray(rawJson), target)
+                rawJson.startsWith("{") -> {
+                    val obj = JSONObject(rawJson)
+                    val graph = obj.optJSONArray("@graph")
+                    if (graph != null) collectEventsInArray(graph, target)
+                    else if (isValidSportsEvent(obj)) target.put(obj)
+                }
+            }
+        } catch (_: Exception) {
+            // Ignore malformed JSON-LD block
+        }
+    }
+
+    private fun collectEventsInArray(array: JSONArray, target: JSONArray) {
+        for (i in 0 until array.length()) {
+            val obj = array.optJSONObject(i) ?: continue
+            if (isValidSportsEvent(obj)) target.put(obj)
+        }
+    }
+
+    private fun isValidSportsEvent(obj: JSONObject): Boolean {
+        val type = obj.optString("@type")
+        if (!type.equals("SportsEvent", ignoreCase = true)) return false
+        val hasTeams = obj.has("homeTeam") && obj.has("awayTeam")
+        val hasName = obj.optString("name").contains(" vs ", ignoreCase = true)
+        return hasTeams || hasName
+    }
+}
