@@ -30,6 +30,8 @@ class PermittedWebObservationConnector(
     private val urlValidator: SourceUrlValidator = SourceUrlValidator()
 ) : PlatformConnector {
 
+    private val safeBaseClient = safeBaseClient.newBuilder().dns(urlValidator.safeDns()).build()
+
     private val requestWindow = java.util.concurrent.ConcurrentHashMap<String, MutableList<Long>>()
 
     override val supportedMethods: List<IntegrationMethod> = listOf(
@@ -97,7 +99,7 @@ class PermittedWebObservationConnector(
         }
 
         val timeoutSec = config.connectTimeoutSec.coerceIn(3, 30).toLong()
-        val client = baseClient.newBuilder()
+        val client = safeBaseClient.newBuilder()
             .connectTimeout(timeoutSec, TimeUnit.SECONDS)
             .readTimeout(timeoutSec, TimeUnit.SECONDS)
             .build()
