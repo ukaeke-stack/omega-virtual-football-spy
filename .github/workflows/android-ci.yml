@@ -54,6 +54,16 @@ jobs:
       - name: Run Android lint
         run: ./gradlew --no-daemon :app:lintDebug --console=plain
 
+      - name: Generate ephemeral CI debug keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -dname "CN=Android Debug,O=Android,C=US" \
+            -keyalg RSA -keysize 2048 -validity 10000
+
       - name: Assemble debug APK
         run: ./gradlew --no-daemon :app:assembleDebug --console=plain
 
