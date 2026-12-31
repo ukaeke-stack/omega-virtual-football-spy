@@ -137,7 +137,7 @@ class Phase7OperationsTest {
         val coordinator = OmegaAcquisitionCoordinator(
             localDb = db,
             connectorTester = PlatformConnectorTester(urlValidator = SourceUrlValidator(allowLoopbackForTests = true)),
-            credentialVault = OmegaCredentialVault(context),
+            credentialVault = OmegaCredentialVault.forTests(context),
             scheduler = fakeAcqScheduler,
             urlValidator = SourceUrlValidator(allowLoopbackForTests = true)
         )
