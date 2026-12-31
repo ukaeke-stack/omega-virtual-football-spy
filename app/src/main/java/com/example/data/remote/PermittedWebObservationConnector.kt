@@ -415,6 +415,18 @@ class PermittedWebObservationConnector(
     private fun isValidSportsEvent(obj: JSONObject): Boolean {
         val type = obj.optString("@type")
         if (!type.equals("SportsEvent", ignoreCase = true)) return false
+
+        // Generic SportsEvent JSON-LD also describes ordinary real-world fixtures.
+        // Only accept explicit virtual/eFootball evidence; otherwise report HTTP_REACHABLE.
+        val virtualEvidence = listOf(
+            "name", "description", "sport", "category", "eventType",
+            "keywords", "additionalType"
+        ).joinToString(" ") { obj.optString(it) }.lowercase()
+        val isExplicitlyVirtual = Regex(
+            """\bvirtual\s+(football|soccer)\b|\be-?football\b|\bsimulated\s+(football|soccer)\b"""
+        ).containsMatchIn(virtualEvidence)
+        if (!isExplicitlyVirtual) return false
+
         val hasTeams = obj.has("homeTeam") && obj.has("awayTeam")
         val hasName = obj.optString("name").contains(" vs ", ignoreCase = true)
         return hasTeams || hasName
