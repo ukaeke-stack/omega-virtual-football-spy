@@ -10,6 +10,7 @@ import com.example.data.model.IntegrationMethod
 import com.example.data.model.PlatformConnectionStatus
 import com.example.data.model.VirtualCategory
 import com.example.data.remote.ManualImportValidator
+import com.example.data.remote.PermittedWebObservationConnector
 import com.example.data.remote.PlatformConnectorTester
 import com.example.data.security.OmegaCredentialVault
 import com.example.data.security.SourceUrlValidator
