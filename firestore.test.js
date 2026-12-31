@@ -148,6 +148,24 @@ test("Bootstrapped admin email requires email_verified == true and enforces RBAC
 
   await assertSucceeds(realAdminDb.collection("users").get());
 
+  // A previously provisioned administrator loses all privileged access when the
+  // Firebase token no longer carries email_verified == true.
+  const unverifiedAdminDb = testEnv.authenticatedContext(ADMIN_UID, {
+    email: "ukaeke@gmail.com",
+    email_verified: false,
+  }).firestore();
+  await assertFails(unverifiedAdminDb.collection("users").get());
+  await assertFails(unverifiedAdminDb.collection("admins").get());
+  await assertFails(
+    unverifiedAdminDb.collection("admins").doc("another_admin").set({
+      userId: "another_admin",
+      email: "another@example.com",
+      role: "ADMINISTRATOR",
+      grantedBy: ADMIN_UID,
+      createdAt: now,
+    })
+  );
+
   // Provision Alice as READ_ONLY, then verify Super Admin promotes her to ADMINISTRATOR
   const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
     email: "alice@example.com",
