@@ -10,6 +10,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -19,6 +20,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.data.repository.OmegaRepository
 import com.example.ui.screens.AuthScreen
+import com.example.ui.screens.EmailVerificationGate
 import com.example.ui.screens.OmegaWorkstationRoot
 import com.example.ui.state.OmegaViewModel
 import com.example.ui.theme.OmegaSpyTheme
@@ -58,6 +60,29 @@ fun OmegaAppEntry() {
         AuthScreen(onAuthSuccess = { currentUser = Firebase.auth.currentUser })
     } else {
         val uid = user.uid
+        var isVerified by remember(uid) { mutableStateOf(user.isEmailVerified) }
+        var isRefreshing by remember(uid) { mutableStateOf(false) }
+        LaunchedEffect(uid) {
+            if (user.isEmailVerified) isVerified = true
+        }
+        if (!isVerified) {
+            EmailVerificationGate(
+                email = user.email,
+                isRefreshing = isRefreshing,
+                onRefresh = {
+                    isRefreshing = true
+                    user.reload().addOnCompleteListener {
+                        isRefreshing = false
+                        isVerified = Firebase.auth.currentUser?.isEmailVerified == true
+                        currentUser = Firebase.auth.currentUser
+                    }
+                },
+                onSignOut = {
+                    Firebase.auth.signOut()
+                    currentUser = null
+                }
+            )
+        } else {
         key(uid) {
             val viewModel: OmegaViewModel = viewModel(
                 key = uid,
@@ -72,6 +97,7 @@ fun OmegaAppEntry() {
                 }
             )
             OmegaWorkstationRoot(viewModel = viewModel)
+        }
         }
     }
 }
