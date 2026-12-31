@@ -130,8 +130,7 @@ class SourceUrlValidator(
             (a == 100 && b in 64..127) || // RFC 6598 CGNAT
             (a == 169 && b == 254) || // Link-local / cloud metadata
             (a == 172 && b in 16..31) ||
-            (a == 192 && b == 0) || // IETF protocol assignments
-            (a == 192 && b == 2) || // Documentation
+            (a == 192 && b == 0 && (c == 0 || c == 2)) || // IETF protocol assignments and documentation
             (a == 192 && b == 88 && c == 99) || // Deprecated 6to4 relay
             (a == 192 && b == 168) ||
             (a == 198 && b in 18..19) || // Benchmarking
@@ -167,7 +166,7 @@ class SourceUrlValidator(
             if (a == 100 && b in 64..127) return true
             if (a == 169 && b == 254) return true
             if (a == 172 && b in 16..31) return true
-            if (a == 192 && (b == 0 || b == 2 || b == 168)) return true
+            if (a == 192 && ((b == 0 && (c == 0 || c == 2)) || b == 168)) return true
             if (a == 192 && b == 88 && c == 99) return true
             if (a == 198 && (b in 18..19 || (b == 51 && c == 100))) return true
             if (a == 203 && b == 0 && c == 113) return true
