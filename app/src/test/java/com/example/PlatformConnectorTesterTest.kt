@@ -204,6 +204,26 @@ class PlatformConnectorTesterTest {
     }
 
     @Test
+    fun `generic real-world SportsEvent metadata is not marked as virtual data`() {
+        val html = """
+            <script type="application/ld+json">
+            {"@type":"SportsEvent","name":"Madrid vs Munich","homeTeam":"Madrid","awayTeam":"Munich"}
+            </script>
+        """.trimIndent()
+        val result = PermittedWebObservationConnector().evaluatePermittedHtml(
+            platformName = "Example",
+            httpCode = 200,
+            latencyMs = 10,
+            html = html,
+            previousContentHash = null,
+            sourceUrl = "https://example.org/events"
+        )
+        assertEquals(PlatformConnectionStatus.HTTP_REACHABLE, result.resultingStatus)
+        assertFalse(result.relevantDataRetrieved)
+        assertEquals(0, result.extractedItemCount)
+    }
+
+    @Test
     fun `permitted web connector extracts SportsEvent JSON-LD, hashes content, and respects CAPTCHA`() = runBlocking {
         val jsonLdHtml = """
             <html><head><script type="application/ld+json">
