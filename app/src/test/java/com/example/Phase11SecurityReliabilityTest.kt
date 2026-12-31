@@ -150,7 +150,7 @@ class Phase11SecurityReliabilityTest {
     @Test
     fun `credential vault encrypts clears all secrets and redacts jwt cookies and api keys`() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
-        val vault = OmegaCredentialVault(ctx)
+        val vault = OmegaCredentialVault.forTests(ctx)
         vault.storeSecret("cred_alpha", "tok_secret_value_123")
         vault.storeSecret("cred_beta", "key_secret_value_456")
         assertTrue(vault.hasSecret("cred_alpha"))
