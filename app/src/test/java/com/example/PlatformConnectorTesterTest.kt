@@ -205,6 +205,34 @@ class PlatformConnectorTesterTest {
     }
 
     @Test
+    fun `explicit virtual event data attributes are extracted without guessing ordinary fixtures`() {
+        val html = """
+            <html><body>
+              <article data-omega-virtual-event="true"
+                data-event-id="vf-2026-01"
+                data-home-team="London Blue"
+                data-away-team="Manchester Red"
+                data-start-time="2026-12-31T18:00:00Z"
+                data-home-score="2"
+                data-away-score="1"></article>
+            </body></html>
+        """.trimIndent()
+        val result = PermittedWebObservationConnector().evaluatePermittedHtml(
+            platformName = "Example",
+            httpCode = 200,
+            latencyMs = 12,
+            html = html,
+            previousContentHash = null,
+            sourceUrl = "https://example.org/virtual"
+        )
+        assertEquals(PlatformConnectionStatus.DATA_VERIFIED, result.resultingStatus)
+        assertEquals(1, result.extractedItemCount)
+        assertTrue(result.rawPayload.orEmpty().contains("London Blue"))
+        assertTrue(result.rawPayload.orEmpty().contains("Manchester Red"))
+        assertTrue(result.rawPayload.orEmpty().contains("2026-12-31T18:00:00Z"))
+    }
+
+    @Test
     fun `generic real-world SportsEvent metadata is not marked as virtual data`() {
         val html = """
             <script type="application/ld+json">
