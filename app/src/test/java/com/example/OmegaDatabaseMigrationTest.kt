@@ -326,7 +326,7 @@ class OmegaDatabaseMigrationTest {
         val coordinator = OmegaAcquisitionCoordinator(
             localDb = db,
             connectorTester = PlatformConnectorTester(urlValidator = SourceUrlValidator(allowLoopbackForTests = true)),
-            credentialVault = OmegaCredentialVault(context),
+            credentialVault = OmegaCredentialVault.forTests(context),
             scheduler = fakeScheduler,
             urlValidator = SourceUrlValidator(allowLoopbackForTests = true)
         )
