@@ -41,6 +41,11 @@ jobs:
           echo "$(dirname "${SDKMANAGER}")" >> "${GITHUB_PATH}"
           chmod +x gradlew
 
+      - name: Prepare non-secret Firebase build templates
+        run: |
+          cp app/google-services.json.example app/google-services.json
+          cp app/firebase_applet_config.xml.example app/src/main/res/values/firebase_applet_config.xml
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
