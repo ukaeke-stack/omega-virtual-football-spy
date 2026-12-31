@@ -72,7 +72,7 @@ object ManualImportValidator {
                 previewJson = "[]"
             )
         }
-        if (trimmed.length > MAX_IMPORT_BYTES) {
+        if (trimmed.toByteArray(Charsets.UTF_8).size > MAX_IMPORT_BYTES) {
             return ImportPreviewResult(
                 format = cleanFormat,
                 sourceLabel = cleanLabel,
