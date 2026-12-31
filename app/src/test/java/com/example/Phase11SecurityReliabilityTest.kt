@@ -62,6 +62,23 @@ class Phase11SecurityReliabilityTest {
             .allowMainThreadQueries()
             .build()
 
+    @Test
+    fun `source URL validation rejects internal destinations and guarded DNS blocks loopback`() {
+        val validator = SourceUrlValidator()
+        assertFalse(validator.validateRequired("https://127.0.0.1/private").isValid)
+        assertFalse(validator.validateRequired("https://10.20.30.40/api").isValid)
+        assertFalse(validator.validateRequired("https://192.0.2.10/api").isValid)
+        assertFalse(validator.validateRequired("http://example.com/api").isValid)
+
+        var blockedLocalhost = false
+        try {
+            validator.safeDns().lookup("localhost")
+        } catch (_: java.net.UnknownHostException) {
+            blockedLocalhost = true
+        }
+        assertTrue("OkHttp DNS policy must reject loopback answers", blockedLocalhost)
+    }
+
     private suspend fun seedBasics(db: OmegaDatabase) {
         val now = System.currentTimeMillis()
         db.virtualCategoryDao().insertAllIgnore(
