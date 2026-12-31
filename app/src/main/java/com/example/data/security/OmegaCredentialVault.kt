@@ -9,11 +9,13 @@ import android.util.Base64
 import com.example.data.model.AuthScheme
 import java.nio.charset.StandardCharsets
 import java.security.KeyFactory
+import java.security.SecureRandom
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 interface CredentialVault {
     fun storeSecret(alias: String, secret: String)
@@ -29,9 +31,12 @@ interface CredentialVault {
  * Credentials are stored strictly locally on device and are NEVER written to Room SQLite,
  * Cloud Firestore, or application logs.
  */
-class OmegaCredentialVault(
-    context: Context
+class OmegaCredentialVault private constructor(
+    context: Context,
+    private val allowInMemoryKeyForTests: Boolean
 ) : CredentialVault {
+
+    constructor(context: Context) : this(context, false)
 
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -120,9 +125,13 @@ class OmegaCredentialVault(
 
     private fun loadOrCreateKey(): SecretKey {
         return loadOrCreateKeystoreKey()
-            ?: throw IllegalStateException(
-                "Android Keystore is unavailable. Credentials were not stored; no ephemeral fallback key is permitted."
-            )
+            ?: if (allowInMemoryKeyForTests) {
+                getOrCreateTestFallbackKey()
+            } else {
+                throw IllegalStateException(
+                    "Android Keystore is unavailable. Credentials were not stored; no ephemeral fallback key is permitted."
+                )
+            }
     }
 
     private fun loadOrCreateKeystoreKey(): SecretKey? {
@@ -152,6 +161,25 @@ class OmegaCredentialVault(
         raw.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").ifBlank { "default_alias" }
 
     companion object {
+        @Volatile
+        private var testFallbackKey: SecretKey? = null
+
+        /**
+         * Test-only constructor for Robolectric environments that do not provide Android Keystore.
+         * Production code can only call the public one-argument constructor and always fails closed.
+         */
+        internal fun forTests(context: Context): OmegaCredentialVault =
+            OmegaCredentialVault(context, true)
+
+        private fun getOrCreateTestFallbackKey(): SecretKey {
+            testFallbackKey?.let { return it }
+            synchronized(OmegaCredentialVault::class.java) {
+                testFallbackKey?.let { return it }
+                val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
+                return SecretKeySpec(bytes, "AES").also { testFallbackKey = it }
+            }
+        }
+
         private const val PREFS_NAME = "omega_credential_vault_prefs"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "omega_vfs_aes_gcm_key_v1"
