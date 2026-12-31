@@ -30,7 +30,7 @@ class PermittedWebObservationConnector(
     private val urlValidator: SourceUrlValidator = SourceUrlValidator()
 ) : PlatformConnector {
 
-    private val safeBaseClient = baseClient.newBuilder().dns(urlValidator.safeDns()).build()
+    private val safeBaseClient = baseClient.newBuilder().dns(urlValidator.safeDns(baseClient.dns)).build()
 
     private val requestWindow = java.util.concurrent.ConcurrentHashMap<String, MutableList<Long>>()
 
