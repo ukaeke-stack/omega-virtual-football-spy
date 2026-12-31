@@ -35,8 +35,9 @@ OMEGA spans twelve architectural modules integrated into a single Jetpack Compos
 2. **Transport vs. Data Verification:** `HTTP_REACHABLE` indicates only network reachability; `DATA_VERIFIED` requires schema-validated virtual football payloads matching the selected integration mode.
 3. **Supported Integration Modes:**
    - `AUTHORIZED_API` / `CUSTOM_PERMITTED_SOURCE` (HTTPS endpoint + token/header stored solely in Android Keystore vault).
-   - `PERMITTED_WEB_OBSERVATION` (HTTPS + explicit opt-in; never bypasses CAPTCHAs or auth walls).
+   - `PERMITTED_WEB_OBSERVATION` (preferred no-key research route when a public page is available; explicit opt-in; only openly returned structured data; never bypasses CAPTCHAs or auth walls).
    - `MANUAL_IMPORT` (validated CSV/JSON batch ingestion with SHA-256 duplicate protection).
+   - Undocumented/private bookmaker endpoints are not a production integration route. Use an API only when its access is documented or expressly authorised.
 
 ---
 
@@ -125,13 +126,14 @@ After cloning onto a clean machine, create local (untracked) configuration files
 
 ## 8. Current Implementation Status & Known Limitations
 
-- **External Data Feeds:** No live sportsbook APIs, scraping endpoints, or bundled match datasets are active out of the box; all platforms remain `NOT_CONFIGURED` until an authorized user supplies valid sources.
+- **External Data Feeds:** No live platform sources or bundled match datasets are active out of the box; all platforms remain `NOT_CONFIGURED` until an operator configures a permitted public page, an authorised API/feed, or a validated manual import. The current web observer extracts explicitly virtual JSON-LD records only; JavaScript-rendered pages without exposed supported markup remain reachable but not data-verified.
 - **ML Model Training Status:** Clean installs report `NO_REAL_ELIGIBLE_DATA`. Advanced Stage B/C model classes (`XGBoost`, `LightGBM`, `CatBoost`, `HMM`) remain `PREPARED_BACKEND_ONLY` (native training libraries are not packaged in the Android APK).
 - **Release Signing & Physical Device QA:** Unsigned release bundle packaging and release vital lint compile cleanly, while final `.aab`/`.apk` upload signing requires an external keystore and physical Android hardware / live emulator interactive QA remains external to the headless CI/build environment.
 - **R8 Minification:** `isMinifyEnabled = false` in `app/build.gradle.kts` until a signed release build with `proguard-rules.pro` is smoke-tested on device.
 
 ### Further Documentation
 
+- Data acquisition policy and access boundaries: `docs/DATA_ACQUISITION_POLICY.md`
 - Developer contribution workflow: `CONTRIBUTING.md`
 - Release, admin, user, Firebase & upgrade guides: `docs/RELEASE_DOCUMENTATION_AND_GUIDES.md`
 - Backup & operational recovery runbook: `docs/OPERATIONAL_RECOVERY_RUNBOOK.md`
