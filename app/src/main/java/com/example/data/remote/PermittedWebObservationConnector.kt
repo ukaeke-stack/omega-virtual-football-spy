@@ -349,6 +349,11 @@ class PermittedWebObservationConnector(
             val block = match.groupValues.getOrNull(1)?.trim().orEmpty()
             collectSportsEventsFromJsonLd(block, extractedObjects)
         }
+
+        // Explicitly marked public-page event cards are a second supported format.
+        // We do not infer virtual events from arbitrary team names or page text.
+        collectExplicitlyMarkedVirtualCards(html, extractedObjects)
+
         val extractedMatches = extractedObjects.length()
 
         return if (extractedMatches > 0) {
@@ -393,28 +398,69 @@ class PermittedWebObservationConnector(
         try {
             when {
                 rawJson.startsWith("[") -> collectEventsInArray(JSONArray(rawJson), target)
-                rawJson.startsWith("{") -> {
-                    val obj = JSONObject(rawJson)
-                    val graph = obj.optJSONArray("@graph")
-                    if (graph != null) collectEventsInArray(graph, target)
-                    else if (isValidSportsEvent(obj)) target.put(obj)
-                }
+                rawJson.startsWith("{") -> collectSportsEventObject(JSONObject(rawJson), target)
             }
         } catch (_: Exception) {
-            // Ignore malformed JSON-LD block
+            // Ignore malformed JSON-LD block; never promote malformed content to verified data.
+        }
+    }
+
+    private fun collectSportsEventObject(obj: JSONObject, target: JSONArray) {
+        val graph = obj.optJSONArray("@graph")
+        if (graph != null) {
+            collectEventsInArray(graph, target)
+        } else if (isValidSportsEvent(obj)) {
+            target.put(obj)
         }
     }
 
     private fun collectEventsInArray(array: JSONArray, target: JSONArray) {
         for (i in 0 until array.length()) {
-            val obj = array.optJSONObject(i) ?: continue
-            if (isValidSportsEvent(obj)) target.put(obj)
+            when (val item = array.opt(i)) {
+                is JSONObject -> collectSportsEventObject(item, target)
+                is JSONArray -> collectEventsInArray(item, target)
+            }
         }
     }
 
+    private fun collectExplicitlyMarkedVirtualCards(html: String, target: JSONArray) {
+        val openingTag = Regex("""<([a-z][a-z0-9:-]*)\\b[^>]*data-omega-virtual-event\\s*=\\s*["'](?:true|1)["'][^>]*>""", RegexOption.IGNORE_CASE)
+        val attribute = Regex("""([a-zA-Z_:][a-zA-Z0-9:._-]*)\\s*=\\s*["']([^"']*)["']""")
+        openingTag.findAll(html).forEach { match ->
+            val attrs = attribute.findAll(match.value).associate {
+                it.groupValues[1].lowercase() to decodeHtmlAttribute(it.groupValues[2])
+            }
+            val home = attrs["data-home-team"]?.trim().orEmpty()
+            val away = attrs["data-away-team"]?.trim().orEmpty()
+            if (home.isBlank() || away.isBlank()) return@forEach
+            val event = JSONObject()
+                .put("@type", "SportsEvent")
+                .put("eventType", "virtual football")
+                .put("name", "Virtual Football: $home vs $away")
+                .put("homeTeam", home)
+                .put("awayTeam", away)
+            attrs["data-event-id"]?.takeIf { it.isNotBlank() }?.let { event.put("identifier", it) }
+            attrs["data-start-time"]?.takeIf { it.isNotBlank() }?.let { event.put("startDate", it) }
+            attrs["data-home-score"]?.toIntOrNull()?.let { event.put("homeScore", it) }
+            attrs["data-away-score"]?.toIntOrNull()?.let { event.put("awayScore", it) }
+            target.put(event)
+        }
+    }
+
+    private fun decodeHtmlAttribute(value: String): String = value
+        .replace("&amp;", "&", ignoreCase = true)
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+
     private fun isValidSportsEvent(obj: JSONObject): Boolean {
-        val type = obj.optString("@type")
-        if (!type.equals("SportsEvent", ignoreCase = true)) return false
+        val typeValue = obj.opt("@type")
+        val typeMatches = when (typeValue) {
+            is JSONArray -> (0 until typeValue.length()).any { typeValue.optString(it).equals("SportsEvent", true) }
+            else -> typeValue?.toString()?.equals("SportsEvent", true) == true
+        }
+        if (!typeMatches) return false
 
         // Generic SportsEvent JSON-LD also describes ordinary real-world fixtures.
         // Only accept explicit virtual/eFootball evidence; otherwise report HTTP_REACHABLE.
