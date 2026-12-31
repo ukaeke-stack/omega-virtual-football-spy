@@ -27,7 +27,7 @@ class AuthorizedApiConnector(
     private val urlValidator: SourceUrlValidator = SourceUrlValidator()
 ) : PlatformConnector {
 
-    private val safeBaseClient = safeBaseClient.newBuilder().dns(urlValidator.safeDns()).build()
+    private val safeBaseClient = baseClient.newBuilder().dns(urlValidator.safeDns()).build()
 
     override val supportedMethods: List<IntegrationMethod> = listOf(
         IntegrationMethod.AUTHORIZED_API,
