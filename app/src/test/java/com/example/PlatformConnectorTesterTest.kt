@@ -256,11 +256,11 @@ class PlatformConnectorTesterTest {
     @Test
     fun `OmegaCredentialVault encrypts, builds headers across instances, clears, and redacts logs`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val vault1 = OmegaCredentialVault(context)
+        val vault1 = OmegaCredentialVault.forTests(context)
         vault1.storeSecret("cred_sportybet", "super-secret-omega-token")
         assertTrue(vault1.hasSecret("cred_sportybet"))
 
-        val vault2 = OmegaCredentialVault(context)
+        val vault2 = OmegaCredentialVault.forTests(context)
         val bearer = vault2.buildAuthHeader("cred_sportybet", AuthScheme.BEARER_TOKEN, "")
         assertEquals("Authorization" to "Bearer super-secret-omega-token", bearer)
 
