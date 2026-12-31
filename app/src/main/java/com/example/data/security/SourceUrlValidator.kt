@@ -106,14 +106,11 @@ class SourceUrlValidator(
         if (isDisallowedIpv4Literal(literal)) return true
         if (isDisallowedIpv6Literal(literal)) return true
 
-        // Check ALL resolved DNS records to prevent multi-A / DNS rebinding internal targets
-        return try {
-            val addresses = InetAddress.getAllByName(literal)
-            addresses.isEmpty() || addresses.any { isDisallowedAddress(it) }
-        } catch (_: Exception) {
-            // Fail closed: a hostname that cannot be resolved cannot be proven public.
-            true
-        }
+        // Hostname DNS is checked by safeDns() immediately before the HTTP
+        // connection. Resolving here makes configuration validation network-dependent
+        // and creates a time-of-check/time-of-use gap. Literal IPs are rejected above;
+        // all DNS answers are validated at connection time by the connector. 
+        return false
     }
 
     private fun isDisallowedIpv4Literal(literal: String): Boolean {
