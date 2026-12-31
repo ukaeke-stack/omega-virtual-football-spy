@@ -250,6 +250,9 @@ class PlatformConnectorTesterTest {
             val verified = tester.executeAcquisitionCheck(platform, cfg, verifyData = true, authHeader = null, previousContentHash = null)
             assertEquals(PlatformConnectionStatus.DATA_VERIFIED, verified.resultingStatus)
             assertEquals(1, verified.extractedItemCount)
+            assertTrue(verified.websiteReachable)
+            assertFalse(verified.endpointReachable)
+            assertFalse(verified.authSucceeded)
             assertNotNull(verified.contentHash)
 
             val spa = tester.executeAcquisitionCheck(platform, cfg, verifyData = true, authHeader = null, previousContentHash = verified.contentHash)
