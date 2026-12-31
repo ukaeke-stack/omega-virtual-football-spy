@@ -1,6 +1,6 @@
 # OMEGA VIRTUAL FOOTBALL SPY
 
-**Native Android Intelligence & Historical Observation Workstation (`com.aistudio.omegavfs.qxtmkr`, `v1.0`, Room Schema `v12`)**
+**Native Android Intelligence & Historical Observation Workstation (`com.aistudio.omegavfs.qxtmkr`, `v2.0`, Room Schema `v12`)**
 
 > **Non-Bookmaker Intelligence Charter:** OMEGA observes legally accessible, explicitly configured virtual football environments, preserves verified records from Day Zero, strictly isolates datasets across categories (`scheduled_virtual`, `instant_virtual`, `efootball`), and performs evidence-backed descriptive, statistical, and governed analytical modeling. It **never** places bets, recommends wagers/stakes, bypasses anti-bot or authentication protections, or fabricates match data.
 
@@ -60,7 +60,7 @@ OMEGA spans twelve architectural modules integrated into a single Jetpack Compos
 
 ## 5. Repository & Secrets Protection
 
-This repository is prepared for a **private GitHub repository**. Sensitive, environment-specific, and signing artifacts are excluded via `.gitignore`:
+This repository may be public. Treat every committed file as publicly readable and never commit credentials or signing material. Sensitive, environment-specific, and signing artifacts are excluded via `.gitignore`:
 
 - `app/google-services.json` (Firebase client credentials & OAuth IDs; use `app/google-services.json.example`)
 - `app/src/main/res/values/firebase_applet_config.xml` (Target Firestore database ID; use `app/firebase_applet_config.xml.example`)
