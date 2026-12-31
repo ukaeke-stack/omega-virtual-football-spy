@@ -2,7 +2,6 @@ package com.example.data.repository
 
 import android.content.Context
 import android.util.Log
-import com.example.R
 import com.example.data.domain.OmegaCommandProcessor
 import com.example.data.local.AcquisitionTaskHistoryEntity
 import com.example.data.local.AppSettingEntity
@@ -214,7 +213,12 @@ class OmegaRepository(
     constructor(context: Context) : this(
         localDb = OmegaDatabase.getInstance(context.applicationContext),
         firestore = FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
+            context.applicationContext.resources.getIdentifier(
+                "firestore_database_id", "string", context.applicationContext.packageName
+            ).let { resourceId ->
+                if (resourceId != 0) context.applicationContext.getString(resourceId)
+                else "(default)"
+            }
         ),
         dbFileProvider = {
             context.applicationContext.getDatabasePath(OmegaDatabase.DATABASE_NAME)
