@@ -258,7 +258,7 @@ object OmegaSystemHealthChecker {
         if (notConfigured == platforms.size && platforms.isNotEmpty()) notes.add("All ${platforms.size} platform sources are NOT_CONFIGURED.")
         if (staleRunning > 0) notes.add("$staleRunning background job(s) appear stale in RUNNING state.")
         if (fkViolations > 0) notes.add("$fkViolations foreign-key integrity violation(s) detected.")
-        if (credentialVault != null && !hwKeystore) notes.add("Credential Vault is not hardware-backed. Secret storage requires Android Keystore; no ephemeral software fallback is used.")
+        if (credentialVault != null && !hwKeystore) notes.add("Credential Vault does not report hardware-backed Android Keystore protection; production writes fail closed if Android Keystore is unavailable.")
 
         val status = when {
             !quickCheck.equals("ok", ignoreCase = true) || fkViolations > 0 -> "CRITICAL"
