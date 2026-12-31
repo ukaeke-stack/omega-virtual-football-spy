@@ -205,15 +205,15 @@ class SourceUrlValidator(
      * This closes the gap between validating a URL and the later socket connection.
      * Mixed public/private DNS answers and lookup failures are rejected.
      */
-    fun safeDns(): Dns = Dns { hostname ->
+    fun safeDns(delegate: Dns = Dns.SYSTEM): Dns = Dns { hostname ->
         val addresses = try {
-            InetAddress.getAllByName(hostname).toList()
+            delegate.lookup(hostname)
         } catch (error: Exception) {
             throw UnknownHostException("Unable to verify public DNS destination for $hostname").apply {
                 initCause(error)
             }
         }
-        if (addresses.isEmpty() || addresses.any(::isDisallowedAddress)) {
+        if (addresses.isEmpty() || (!allowLoopbackForTests && addresses.any(::isDisallowedAddress))) {
             throw UnknownHostException("DNS destination for $hostname includes a non-public address.")
         }
         addresses
