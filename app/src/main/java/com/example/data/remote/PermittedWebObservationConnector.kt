@@ -338,7 +338,7 @@ class PermittedWebObservationConnector(
         }
 
         // Normalized structural fingerprint for source-change detection
-        val normalizedStructure = html.replace(Regex("\s+"), " ").take(32_000)
+        val normalizedStructure = html.replace(Regex("""\s+"""), " ").take(32_000)
         val hash = sha256Hex(normalizedStructure)
         val changed = previousContentHash != null && previousContentHash != hash
 
