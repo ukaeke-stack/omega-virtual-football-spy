@@ -164,24 +164,19 @@ data class StorageDiagnostics(
     val databasePath: String
 )
 
-private object NoOpCredentialVault : CredentialVault {
-    private val mem = mutableMapOf<String, String>()
+private object UnavailableCredentialVault : CredentialVault {
     override fun storeSecret(alias: String, secret: String) {
-        if (secret.isBlank()) mem.remove(alias) else mem[alias] = secret.trim()
-    }
-    override fun hasSecret(alias: String): Boolean = mem.containsKey(alias)
-    override fun buildAuthHeader(alias: String, scheme: AuthScheme, headerName: String): Pair<String, String>? {
-        if (scheme == AuthScheme.NONE) return null
-        val s = mem[alias] ?: return null
-        val hdr = headerName.ifBlank { scheme.defaultHeader.ifBlank { "Authorization" } }
-        return when (scheme) {
-            AuthScheme.NONE -> null
-            AuthScheme.BEARER_TOKEN -> hdr to (if (s.startsWith("Bearer ", true)) s else "Bearer $s")
-            AuthScheme.API_KEY_HEADER -> hdr to s
-            AuthScheme.BASIC_CREDENTIALS -> hdr to (if (s.startsWith("Basic ", true)) s else "Basic $s")
+        if (secret.isNotBlank()) {
+            throw IllegalStateException("Credential Vault is not configured for this repository instance.")
         }
     }
-    override fun clearSecret(alias: String) { mem.remove(alias) }
+    override fun hasSecret(alias: String): Boolean = false
+    override fun buildAuthHeader(
+        alias: String,
+        scheme: AuthScheme,
+        headerName: String
+    ): Pair<String, String>? = null
+    override fun clearSecret(alias: String) = Unit
     override fun isHardwareKeystoreBacked(): Boolean = false
 }
 
@@ -209,7 +204,7 @@ class OmegaRepository(
     private val connectorTester: PlatformConnectorTester = PlatformConnectorTester(),
     private val dbFileProvider: () -> File? = { null },
     private val filesDirProvider: () -> File? = { null },
-    private val credentialVault: CredentialVault = NoOpCredentialVault,
+    private val credentialVault: CredentialVault = UnavailableCredentialVault,
     private val scheduler: AcquisitionScheduler = NoOpAcquisitionScheduler,
     private val urlValidator: SourceUrlValidator = SourceUrlValidator(),
     private val schedulePatternWork: (Long, String) -> String = { hours, scope -> "noop-pattern-${hours}h-$scope" },
