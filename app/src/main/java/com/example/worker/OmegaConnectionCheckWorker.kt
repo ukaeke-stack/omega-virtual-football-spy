@@ -102,7 +102,7 @@ class OmegaConnectionCheckWorker(
 
         val previousHash = db.connectionTestHistoryDao().getLatestForPlatform(platformId)?.contentHash
         val tester = connectorTesterOverride ?: PlatformConnectorTester()
-        val effectiveVerifyData = verifyData && shouldVerifyData(config)
+        val effectiveVerifyData = verifyData && shouldVerifyData(config, platform.endpointUrl)
 
         val outcome = try {
             tester.executeAcquisitionCheck(
@@ -329,11 +329,12 @@ class OmegaConnectionCheckWorker(
         )
     }
 
-    private fun shouldVerifyData(config: SourceConfigEntity): Boolean {
+    private fun shouldVerifyData(config: SourceConfigEntity, platformEndpointUrl: String): Boolean {
         return when (IntegrationMethod.fromRaw(config.integrationMethod)) {
             IntegrationMethod.AUTHORIZED_API,
             IntegrationMethod.CUSTOM_PERMITTED_SOURCE -> config.apiEndpointUrl.isNotBlank()
-            IntegrationMethod.PERMITTED_WEB_OBSERVATION -> config.allowWebObservation && config.websiteUrl.isNotBlank()
+            IntegrationMethod.PERMITTED_WEB_OBSERVATION -> config.allowWebObservation &&
+                config.websiteUrl.ifBlank { platformEndpointUrl }.isNotBlank()
             IntegrationMethod.MANUAL_IMPORT -> false
         }
     }
