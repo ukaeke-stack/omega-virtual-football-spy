@@ -8,6 +8,7 @@ import com.example.data.model.PlatformConnectionStatus
 import com.example.data.security.OmegaCredentialVault
 import com.example.data.security.SourceUrlValidator
 import java.io.IOException
+import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
@@ -27,7 +28,10 @@ class AuthorizedApiConnector(
     private val urlValidator: SourceUrlValidator = SourceUrlValidator()
 ) : PlatformConnector {
 
-    private val safeBaseClient = baseClient.newBuilder().dns(urlValidator.safeDns(baseClient.dns)).build()
+    private val safeBaseClient = baseClient.newBuilder()
+        .proxy(Proxy.NO_PROXY)
+        .dns(urlValidator.safeDns(baseClient.dns))
+        .build()
 
     override val supportedMethods: List<IntegrationMethod> = listOf(
         IntegrationMethod.AUTHORIZED_API,
