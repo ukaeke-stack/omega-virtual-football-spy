@@ -130,8 +130,8 @@ class Phase7OperationsTest {
         dispatcher: OperationalWorkDispatcher = FakeOperationalDispatcher()
     ): Pair<ExecutionManager, OperationalSchedulerService> {
         val fakeAcqScheduler = object : AcquisitionScheduler {
-            override fun schedulePeriodicPlatformCheck(platformId: String, intervalMinutes: Int, sessionId: String?, verifyData: Boolean) = "p-$platformId"
-            override fun enqueueImmediatePlatformCheck(platformId: String, sessionId: String?, verifyData: Boolean) = "o-$platformId"
+            override suspend fun schedulePeriodicPlatformCheck(platformId: String, intervalMinutes: Int, sessionId: String?, verifyData: Boolean) = "p-$platformId"
+            override suspend fun enqueueImmediatePlatformCheck(platformId: String, sessionId: String?, verifyData: Boolean) = "o-$platformId"
             override fun cancelPlatformWork(platformId: String) = Unit
         }
         val coordinator = OmegaAcquisitionCoordinator(
