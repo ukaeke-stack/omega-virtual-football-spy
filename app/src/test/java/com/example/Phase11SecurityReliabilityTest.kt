@@ -328,10 +328,17 @@ class Phase11SecurityReliabilityTest {
 
     @Test
     fun `bounded response reader and jittered retry policy behave safely`() = runBlocking {
-        val hugePayload = "A".repeat(100_000)
-        val body = hugePayload.toResponseBody("text/plain".toMediaType())
-        val truncated = readBoundedBodyString(body, maxBytes = 4096)
-        assertEquals(4096, truncated.length)
+        val exactLimit = "A".repeat(4096).toResponseBody("text/plain".toMediaType())
+        assertEquals(4096, readBoundedBodyString(exactLimit, maxBytes = 4096).length)
+
+        val oversized = "A".repeat(4097).toResponseBody("text/plain".toMediaType())
+        var rejectedOversizedBody = false
+        try {
+            readBoundedBodyString(oversized, maxBytes = 4096)
+        } catch (e: java.io.IOException) {
+            rejectedOversizedBody = e.message?.contains("safety limit") == true
+        }
+        assertTrue("Oversized HTTP responses must be rejected, not truncated", rejectedOversizedBody)
 
         var attempts = 0
         val res = NetworkRetryPolicy.executeWithRetry(
