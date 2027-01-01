@@ -48,6 +48,7 @@ class OmegaConnectionCheckWorker(
         // Reuse the pending task row across retries. A later periodic execution
         // receives a new row once its previous execution has a completion time.
         val pendingTask = db.acquisitionTaskHistoryDao().getPendingForWorkRequest(id.toString())
+        val taskScheduledAtMs = pendingTask?.scheduledAtMs ?: now
         val taskId = pendingTask?.taskId ?: "task-${UUID.randomUUID().toString().take(10)}"
         db.acquisitionTaskHistoryDao().upsert(
             (pendingTask ?: AcquisitionTaskHistoryEntity(
@@ -82,7 +83,7 @@ class OmegaConnectionCheckWorker(
                     taskStatus = AcquisitionTaskStatus.CANCELLED.name,
                     attemptCount = runAttemptCount + 1,
                     executionSummary = "Skipped ${platform.name}: source disabled by operator.",
-                    scheduledAtMs = now,
+                    scheduledAtMs = taskScheduledAtMs,
                     completedAtMs = now
                 )
             )
@@ -104,7 +105,7 @@ class OmegaConnectionCheckWorker(
                     taskStatus = AcquisitionTaskStatus.CANCELLED.name,
                     attemptCount = runAttemptCount + 1,
                     executionSummary = "Skipped ${platform.name}: observation session no longer exists.",
-                    scheduledAtMs = now,
+                    scheduledAtMs = taskScheduledAtMs,
                     completedAtMs = now
                 )
             )
@@ -122,7 +123,7 @@ class OmegaConnectionCheckWorker(
                     taskStatus = AcquisitionTaskStatus.CANCELLED.name,
                     attemptCount = runAttemptCount + 1,
                     executionSummary = "Skipped ${platform.name} check because observation session ${session.sessionId} is PAUSED.",
-                    scheduledAtMs = now,
+                    scheduledAtMs = taskScheduledAtMs,
                     completedAtMs = now
                 )
             )
@@ -143,7 +144,7 @@ class OmegaConnectionCheckWorker(
                     taskStatus = AcquisitionTaskStatus.CANCELLED.name,
                     attemptCount = runAttemptCount + 1,
                     executionSummary = "Skipped stale work for terminal session ${session.sessionId}.",
-                    scheduledAtMs = now,
+                    scheduledAtMs = taskScheduledAtMs,
                     completedAtMs = now
                 )
             )
@@ -189,7 +190,7 @@ class OmegaConnectionCheckWorker(
                     taskStatus = AcquisitionTaskStatus.CANCELLED.name,
                     attemptCount = runAttemptCount + 1,
                     executionSummary = "Acquisition worker was stopped before result persistence.",
-                    scheduledAtMs = now,
+                    scheduledAtMs = taskScheduledAtMs,
                     completedAtMs = System.currentTimeMillis()
                 )
             )
@@ -213,7 +214,7 @@ class OmegaConnectionCheckWorker(
                         taskStatus = AcquisitionTaskStatus.CANCELLED.name,
                         attemptCount = runAttemptCount + 1,
                         executionSummary = "Discarded ${platform.name} response because its observation session is no longer ACTIVE.",
-                        scheduledAtMs = now,
+                        scheduledAtMs = taskScheduledAtMs,
                         completedAtMs = now
                     )
                 )
@@ -233,6 +234,7 @@ class OmegaConnectionCheckWorker(
                 uniqueWorkName = uniqueWorkName,
                 workId = id.toString(),
                 taskId = taskId,
+                taskScheduledAtMs = taskScheduledAtMs,
                 attemptNumber = runAttemptCount + 1
             )
         } catch (inactive: InactiveObservationSessionException) {
@@ -248,7 +250,7 @@ class OmegaConnectionCheckWorker(
                     attemptCount = runAttemptCount + 1,
                     executionSummary = "Discarded ${platform.name} response: ${inactive.message}",
                     errorMessage = inactive.message,
-                    scheduledAtMs = now,
+                    scheduledAtMs = taskScheduledAtMs,
                     completedAtMs = System.currentTimeMillis()
                 )
             )
@@ -280,6 +282,7 @@ class OmegaConnectionCheckWorker(
         uniqueWorkName: String,
         workId: String,
         taskId: String,
+        taskScheduledAtMs: Long,
         attemptNumber: Int
     ) {
         val now = System.currentTimeMillis()
@@ -460,7 +463,7 @@ class OmegaConnectionCheckWorker(
                 attemptCount = attemptNumber,
                 executionSummary = OmegaCredentialVault.redactForLogs(persistedOutcome.message),
                 errorMessage = persistedOutcome.failureReason?.let { OmegaCredentialVault.redactForLogs(it) },
-                scheduledAtMs = now,
+                scheduledAtMs = taskScheduledAtMs,
                 completedAtMs = if (taskStatus == AcquisitionTaskStatus.RETRY_SCHEDULED) null else now
             )
         )
