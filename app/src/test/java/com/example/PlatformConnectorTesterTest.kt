@@ -124,8 +124,8 @@ class PlatformConnectorTesterTest {
 
         withLocalHttpServer(
             listOf(
-                "HTTP/1.1 405 Method Not Allowed\\r\\nContent-Length: 0\\r\\n\\r\\n",
-                "HTTP/1.1 401 Unauthorized\\r\\nContent-Length: 0\\r\\n\\r\\n"
+                "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
             )
         ) { url ->
             val outcome = tester.executeAcquisitionCheck(
@@ -143,8 +143,8 @@ class PlatformConnectorTesterTest {
 
         withLocalHttpServer(
             listOf(
-                "HTTP/1.1 405 Method Not Allowed\\r\\nContent-Length: 0\\r\\n\\r\\n",
-                "HTTP/1.1 429 Too Many Requests\\r\\nContent-Length: 0\\r\\n\\r\\n"
+                "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n"
             )
         ) { url ->
             val outcome = tester.executeAcquisitionCheck(
