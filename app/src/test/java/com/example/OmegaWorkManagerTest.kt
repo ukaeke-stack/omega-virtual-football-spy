@@ -166,7 +166,9 @@ class OmegaWorkManagerTest {
 
         wm.cancelWorkById(request.id).result.get()
         assertEquals(1, reconcilePendingAcquisitionTasks(db, wm, 300L))
-        val recovered = dao.getForWorkRequest(request.id.toString()).single()
+        val recoveredRows = dao.getForWorkRequest(request.id.toString())
+        assertEquals("Recovery must retain the superseded duplicate as immutable history.", 2, recoveredRows.size)
+        val recovered = recoveredRows.single { it.taskId == task.taskId }
         assertEquals(AcquisitionTaskStatus.CANCELLED.name, recovered.taskStatus)
         assertEquals(300L, recovered.completedAtMs)
         assertEquals(null, dao.getPendingForWorkRequest(request.id.toString()))
