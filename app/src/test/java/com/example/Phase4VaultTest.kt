@@ -63,6 +63,10 @@ class Phase4VaultTest {
             assertEquals(0, histEvents[0].homeScore)
             assertEquals(1, histEvents[0].observationCount)
 
+            // Simulate a stale denormalized counter: sequence allocation must use
+            // persisted observations, not this cached aggregate field.
+            db.historicalEventRecordDao().upsert(histEvents[0].copy(observationCount = 0))
+
             // Subsequent observation with score change (1-0) and FT status
             val payload2 = """
                 {
