@@ -304,7 +304,7 @@ class OmegaWorkManagerTest {
                 assertEquals("Connection history must roll back with the failed transaction.", 0, connectionRows)
 
                 val normalizedCursor = db.openHelper.readableDatabase.query(
-                    "SELECT COUNT(*) FROM normalized_events WHERE source_platform_id = 'sportybet'"
+                    "SELECT COUNT(*) FROM normalized_events WHERE source_event_id = 'atomic-worker-1'"
                 )
                 val normalizedRows = normalizedCursor.use { if (it.moveToFirst()) it.getInt(0) else -1 }
                 assertEquals("Phase 3 event writes must roll back with the worker outcome.", 0, normalizedRows)
