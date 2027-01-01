@@ -76,6 +76,8 @@ class OmegaWorkManagerTest {
         val db = OmegaDatabase.getInstance(context)
         val validJson = """{"events":[{"eventId":"wk-1","homeTeam":"City Blue","awayTeam":"United Red","homeScore":3,"awayScore":0}]}"""
         val okResp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${validJson.length}\r\n\r\n$validJson"
+        val invalidJson = """{"events":[{"eventId":"wk-invalid-1","homeTeam":"","awayTeam":"","homeScore":1,"awayScore":0}]}"""
+        val invalidResp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${invalidJson.length}\r\n\r\n$invalidJson"
         val transientResp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"
 
         OmegaConnectionCheckWorker.connectorTesterOverride = PlatformConnectorTester(
@@ -87,7 +89,7 @@ class OmegaWorkManagerTest {
         )
 
         try {
-            withLocalHttpServer(listOf(okResp, transientResp, transientResp)) { url ->
+            withLocalHttpServer(listOf(okResp, invalidResp, transientResp, transientResp)) { url ->
                 val sporty = db.platformDao().getById("sportybet")!!
                 db.platformDao().upsert(
                     sporty.copy(
@@ -139,14 +141,25 @@ class OmegaWorkManagerTest {
                 assertEquals(1, updatedSession.checksExecuted)
                 assertEquals(1, updatedSession.verifiedRetrievals)
 
-                // 2. Paused session skips execution cleanly without hitting network
+                // 2. HTTP-valid JSON with unusable event fields must not be published
+                // as DATA_VERIFIED after Phase 3 rejects the record.
+                val invalidWorker = TestListenableWorkerBuilder<OmegaConnectionCheckWorker>(context)
+                    .setInputData(input)
+                    .build()
+                assertEquals(ListenableWorker.Result.success(), invalidWorker.doWork())
+                val downgradedPlatform = db.platformDao().getById("sportybet")!!
+                assertEquals(PlatformConnectionStatus.HTTP_REACHABLE.name, downgradedPlatform.connectionStatus)
+                val afterInvalidSession = db.observationSessionDao().getById(sessionId)!!
+                assertEquals(1, afterInvalidSession.verifiedRetrievals)
+
+                // 3. Paused session skips execution cleanly without hitting network
                 db.observationSessionDao().upsert(updatedSession.copy(sessionStatus = ObservationSessionStatus.PAUSED.name))
                 val pausedWorker = TestListenableWorkerBuilder<OmegaConnectionCheckWorker>(context)
                     .setInputData(input)
                     .build()
                 assertEquals(ListenableWorker.Result.success(), pausedWorker.doWork())
 
-                // 3. Re-activate session and trigger HTTP 503 -> Result.retry() when runAttemptCount < retryLimit
+                // 4. Re-activate session and trigger HTTP 503 -> Result.retry() when runAttemptCount < retryLimit
                 db.observationSessionDao().upsert(updatedSession.copy(sessionStatus = ObservationSessionStatus.ACTIVE.name))
                 val retryWorker = TestListenableWorkerBuilder<OmegaConnectionCheckWorker>(context)
                     .setInputData(input)
@@ -154,7 +167,7 @@ class OmegaWorkManagerTest {
                     .build()
                 assertEquals(ListenableWorker.Result.retry(), retryWorker.doWork())
 
-                // 4. Exhaust retries (runAttemptCount == retryLimit) -> Result.failure()
+                // 5. Exhaust retries (runAttemptCount == retryLimit) -> Result.failure()
                 val failWorker = TestListenableWorkerBuilder<OmegaConnectionCheckWorker>(context)
                     .setInputData(input)
                     .setRunAttemptCount(2)
