@@ -48,6 +48,21 @@ class PlatformConnectorTesterTest {
     )
 
     @Test
+    fun `bounded HTTP body reader rejects truncation beyond byte limit`() {
+        val exactLimit = okhttp3.ResponseBody.create(null, "12345")
+        assertEquals("12345", com.example.data.remote.readBoundedBodyString(exactLimit, maxBytes = 5))
+
+        val oversized = okhttp3.ResponseBody.create(null, "123456")
+        var rejected = false
+        try {
+            com.example.data.remote.readBoundedBodyString(oversized, maxBytes = 5)
+        } catch (error: java.io.IOException) {
+            rejected = error.message.orEmpty().contains("safety limit")
+        }
+        assertTrue("Oversized response must be rejected, not silently truncated", rejected)
+    }
+
+    @Test
     fun `blank endpoint returns NOT_CONFIGURED with false reachability and data flags`() = runBlocking {
         val outcome = tester.testEndpoint("SportyBet", "   ")
         assertEquals(PlatformConnectionStatus.NOT_CONFIGURED, outcome.status)
