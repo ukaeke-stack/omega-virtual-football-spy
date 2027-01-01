@@ -130,6 +130,7 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
                 val session = db.observationSessionDao().getById(sessionId)
                 if (session == null ||
                     session.platformId != platformId ||
+                    session.categoryId != categoryIdHint ||
                     session.sessionStatus != ObservationSessionStatus.ACTIVE.name
                 ) {
                     throw InactiveObservationSessionException(
