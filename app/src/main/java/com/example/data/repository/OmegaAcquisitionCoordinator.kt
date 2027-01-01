@@ -115,7 +115,8 @@ class OmegaAcquisitionCoordinator(
                     rawPayload = outcome.rawPayload,
                     sourceReference = outcome.sourceReference ?: config.apiEndpointUrl.ifBlank { config.websiteUrl },
                     defaultCategoryId = activeSession?.categoryId ?: VirtualCategory.SCHEDULED_VIRTUAL.id,
-                    observedAtMs = now
+                    observedAtMs = now,
+                    sessionId = activeSession?.sessionId
                 )
                 pipelineSummary = " | Phase 3 normalized ${proc.recordsNormalized}/${proc.recordsReceived} (${proc.recordsVerified} verified, ${proc.recordsPartiallyVerified} partial, ${proc.recordsDuplicated} dup, ${proc.recordsRejected} rejected)"
                 val acceptedEventCount = proc.recordsVerified +
