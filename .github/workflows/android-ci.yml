@@ -51,30 +51,48 @@ jobs:
       - name: Run unit and Robolectric tests
         shell: bash
         run: |
+          set -o pipefail
           for attempt in 1 2 3 4; do
-            if ./gradlew --no-daemon --no-configuration-cache :app:testDebugUnitTest --console=plain; then
+            log_file="$(mktemp)"
+            if ./gradlew --no-daemon --no-configuration-cache :app:testDebugUnitTest --console=plain 2>&1 | tee "$log_file"; then
+              rm -f "$log_file"
               exit 0
             fi
-            if [ "$attempt" -eq 4 ]; then
-              echo "Unit/Robolectric tests failed after four attempts."
+            if ! grep -Eiq 'HTTP[[:space:]]*429|status code 429|MavenArtifactFetcher|Could not (GET|HEAD|POST)|UnknownHostException|ConnectException|SocketTimeoutException|Connection reset|connection timed out|Temporary failure in name resolution|PKIX path building failed|handshake_failure' "$log_file"; then
+              echo "Unit/Robolectric tests failed for a non-transient or unclassified reason; not retrying."
+              rm -f "$log_file"
               exit 1
             fi
-            echo "Gradle test attempt $attempt failed; retrying after transient repository/network errors."
+            rm -f "$log_file"
+            if [ "$attempt" -eq 4 ]; then
+              echo "Unit/Robolectric tests still failed after four transient dependency/network retries."
+              exit 1
+            fi
+            echo "Transient dependency/network failure detected; retrying test task (attempt $((attempt + 1))/4)."
             sleep $((attempt * 20))
           done
 
       - name: Run Android lint
         shell: bash
         run: |
+          set -o pipefail
           for attempt in 1 2 3 4; do
-            if ./gradlew --no-daemon --no-configuration-cache :app:lintDebug --console=plain; then
+            log_file="$(mktemp)"
+            if ./gradlew --no-daemon --no-configuration-cache :app:lintDebug --console=plain 2>&1 | tee "$log_file"; then
+              rm -f "$log_file"
               exit 0
             fi
-            if [ "$attempt" -eq 4 ]; then
-              echo "Android lint failed after four attempts."
+            if ! grep -Eiq 'HTTP[[:space:]]*429|status code 429|MavenArtifactFetcher|Could not (GET|HEAD|POST)|UnknownHostException|ConnectException|SocketTimeoutException|Connection reset|connection timed out|Temporary failure in name resolution|PKIX path building failed|handshake_failure' "$log_file"; then
+              echo "Android lint failed for a non-transient or unclassified reason; not retrying."
+              rm -f "$log_file"
               exit 1
             fi
-            echo "Gradle lint attempt $attempt failed; retrying after transient repository/network errors."
+            rm -f "$log_file"
+            if [ "$attempt" -eq 4 ]; then
+              echo "Android lint still failed after four transient dependency/network retries."
+              exit 1
+            fi
+            echo "Transient dependency/network failure detected; retrying lint task (attempt $((attempt + 1))/4)."
             sleep $((attempt * 20))
           done
 
