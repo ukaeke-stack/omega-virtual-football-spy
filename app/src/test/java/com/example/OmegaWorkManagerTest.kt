@@ -132,16 +132,44 @@ class OmegaWorkManagerTest {
         )
         dao.upsert(task)
 
-        reconcilePendingAcquisitionTasks(db, wm, 200L)
-        assertEquals("Active ENQUEUED work must remain pending.", null, dao.getForWorkRequest(request.id.toString()).single().completedAtMs)
-        assertEquals(AcquisitionTaskStatus.RUNNING.name, dao.getForWorkRequest(request.id.toString()).single().taskStatus)
+        assertEquals(1, reconcilePendingAcquisitionTasks(db, wm, 200L))
+        val enqueued = dao.getForWorkRequest(request.id.toString()).single()
+        assertEquals("Active ENQUEUED work must remain pending.", null, enqueued.completedAtMs)
+        assertEquals(AcquisitionTaskStatus.ENQUEUED.name, enqueued.taskStatus)
+
+        // Repeating recovery without a WorkManager state change is idempotent.
+        assertEquals(0, reconcilePendingAcquisitionTasks(db, wm, 250L))
 
         wm.cancelWorkById(request.id).result.get()
-        reconcilePendingAcquisitionTasks(db, wm, 300L)
+        assertEquals(1, reconcilePendingAcquisitionTasks(db, wm, 300L))
         val recovered = dao.getForWorkRequest(request.id.toString()).single()
         assertEquals(AcquisitionTaskStatus.CANCELLED.name, recovered.taskStatus)
         assertEquals(300L, recovered.completedAtMs)
         assertEquals(null, dao.getPendingForWorkRequest(request.id.toString()))
+        assertEquals(0, reconcilePendingAcquisitionTasks(db, wm, 400L))
+    }
+
+    @Test
+    fun `missing WorkManager history is preserved for manual inspection`() = runBlocking {
+        val db = OmegaDatabase.getInstance(context)
+        val dao = db.acquisitionTaskHistoryDao()
+        val orphan = AcquisitionTaskHistoryEntity(
+            taskId = "task-pruned-work-info",
+            workRequestId = java.util.UUID.randomUUID().toString(),
+            uniqueWorkName = "omega_once_pruned",
+            platformId = "sportybet",
+            triggerType = "ONE_TIME",
+            taskStatus = AcquisitionTaskStatus.RUNNING.name,
+            attemptCount = 1,
+            executionSummary = "Awaiting recovery.",
+            scheduledAtMs = 100L
+        )
+        dao.upsert(orphan)
+
+        assertEquals(0, reconcilePendingAcquisitionTasks(db, WorkManager.getInstance(context), 500L))
+        val preserved = dao.getForWorkRequest(orphan.workRequestId).single()
+        assertEquals(AcquisitionTaskStatus.RUNNING.name, preserved.taskStatus)
+        assertEquals(null, preserved.completedAtMs)
     }
 
     @Test
