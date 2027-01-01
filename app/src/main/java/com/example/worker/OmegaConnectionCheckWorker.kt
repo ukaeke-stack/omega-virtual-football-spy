@@ -64,6 +64,26 @@ class OmegaConnectionCheckWorker(
         }
 
         val session = if (sessionId != null) db.observationSessionDao().getById(sessionId) else null
+        if (sessionId != null && session == null) {
+            // A queued worker whose session has been deleted is stale. Never let it
+            // continue as an unscoped acquisition or create orphaned session history.
+            db.acquisitionTaskHistoryDao().upsert(
+                AcquisitionTaskHistoryEntity(
+                    taskId = "task-${UUID.randomUUID().toString().take(10)}",
+                    workRequestId = id.toString(),
+                    uniqueWorkName = uniqueWorkName,
+                    platformId = platformId,
+                    sessionId = sessionId,
+                    triggerType = triggerType,
+                    taskStatus = AcquisitionTaskStatus.CANCELLED.name,
+                    attemptCount = runAttemptCount + 1,
+                    executionSummary = "Skipped ${platform.name}: observation session no longer exists.",
+                    scheduledAtMs = now,
+                    completedAtMs = now
+                )
+            )
+            return Result.success()
+        }
         if (session != null && session.sessionStatus == ObservationSessionStatus.PAUSED.name) {
             db.acquisitionTaskHistoryDao().upsert(
                 AcquisitionTaskHistoryEntity(
@@ -118,6 +138,31 @@ class OmegaConnectionCheckWorker(
 
         if (isStopped) {
             return Result.success()
+        }
+
+        // Re-read after the network request: a pause/stop may have happened while
+        // the connector was in flight. Discard the response instead of persisting
+        // events or incrementing the session's retrieval counters.
+        if (sessionId != null) {
+            val latestSession = db.observationSessionDao().getById(sessionId)
+            if (latestSession == null || latestSession.sessionStatus != ObservationSessionStatus.ACTIVE.name) {
+                db.acquisitionTaskHistoryDao().upsert(
+                    AcquisitionTaskHistoryEntity(
+                        taskId = "task-${UUID.randomUUID().toString().take(10)}",
+                        workRequestId = id.toString(),
+                        uniqueWorkName = uniqueWorkName,
+                        platformId = platformId,
+                        sessionId = sessionId,
+                        triggerType = triggerType,
+                        taskStatus = AcquisitionTaskStatus.CANCELLED.name,
+                        attemptCount = runAttemptCount + 1,
+                        executionSummary = "Discarded ${platform.name} response because its observation session is no longer ACTIVE.",
+                        scheduledAtMs = now,
+                        completedAtMs = now
+                    )
+                )
+                return Result.success()
+            }
         }
 
         persistCheckOutcome(
