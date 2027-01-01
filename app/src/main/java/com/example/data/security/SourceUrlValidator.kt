@@ -113,27 +113,34 @@ class SourceUrlValidator(
         return false
     }
 
-    private fun isDisallowedIpv4Literal(literal: String): Boolean {
-        val ipv4Match = Regex("""^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$""").matchEntire(literal)
-            ?: return false
-        val octets = ipv4Match.groupValues.drop(1).mapNotNull { it.toIntOrNull() }
-        if (octets.size != 4 || octets.any { it !in 0..255 }) return true
-        val a = octets[0]
-        val b = octets[1]
-        val c = octets[2]
+    private fun isDisallowedIpv4Bytes(a: Int, b: Int, c: Int, d: Int): Boolean {
         return a == 0 ||
             a == 10 ||
             a == 127 ||
-            (a == 100 && b in 64..127) || // RFC 6598 CGNAT
+            (a == 100 && b in 64..127) || // RFC 6598 shared address space
             (a == 169 && b == 254) || // Link-local / cloud metadata
             (a == 172 && b in 16..31) ||
-            (a == 192 && b == 0 && (c == 0 || c == 2)) || // IETF protocol assignments and documentation
+            (a == 192 && b == 0) || // IETF protocol assignments (192.0.0.0/24)
+            (a == 192 && b == 0 && c == 2) || // Documentation (redundant by design)
             (a == 192 && b == 88 && c == 99) || // Deprecated 6to4 relay
             (a == 192 && b == 168) ||
             (a == 198 && b in 18..19) || // Benchmarking
             (a == 198 && b == 51 && c == 100) || // Documentation
             (a == 203 && b == 0 && c == 113) || // Documentation
             (a in 224..255) // Multicast & reserved
+    }
+
+    private fun isDisallowedIpv4Literal(literal: String): Boolean {
+        val ipv4Match = Regex("""^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$""").matchEntire(literal)
+            ?: return false
+        val octets = ipv4Match.groupValues.drop(1).mapNotNull { it.toIntOrNull() }
+        if (octets.size != 4 || octets.any { it !in 0..255 }) return true
+        return isDisallowedIpv4Bytes(
+            octets[0],
+            octets[1],
+            octets[2],
+            octets[3]
+        )
     }
 
     private fun isDisallowedIpv6Literal(literal: String): Boolean {
@@ -156,18 +163,13 @@ class SourceUrlValidator(
         }
         val bytes = addr.address
         if (bytes.size == 4) {
-            val a = bytes[0].toInt() and 0xFF
-            val b = bytes[1].toInt() and 0xFF
-            val c = bytes[2].toInt() and 0xFF
-            if (a == 0 || a == 10 || a == 127) return true
-            if (a == 100 && b in 64..127) return true
-            if (a == 169 && b == 254) return true
-            if (a == 172 && b in 16..31) return true
-            if (a == 192 && ((b == 0 && (c == 0 || c == 2)) || b == 168)) return true
-            if (a == 192 && b == 88 && c == 99) return true
-            if (a == 198 && (b in 18..19 || (b == 51 && c == 100))) return true
-            if (a == 203 && b == 0 && c == 113) return true
-            if (a >= 224) return true
+            if (isDisallowedIpv4Bytes(
+                    bytes[0].toInt() and 0xFF,
+                    bytes[1].toInt() and 0xFF,
+                    bytes[2].toInt() and 0xFF,
+                    bytes[3].toInt() and 0xFF
+                )
+            ) return true
         } else if (bytes.size == 16) {
             val b0 = bytes[0].toInt() and 0xFF
             val b1 = bytes[1].toInt() and 0xFF
