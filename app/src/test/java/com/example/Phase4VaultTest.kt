@@ -56,7 +56,7 @@ class Phase4VaultTest {
                 }
             """.trimIndent()
 
-            pipeline.processAcquiredPayload("sportybet", "AUTHORIZED_API", payload1, "https://api.example.com", VirtualCategory.SCHEDULED_VIRTUAL.id)
+            pipeline.processAcquiredPayload("sportybet", "AUTHORIZED_API", payload1, "https://api.example.com", VirtualCategory.SCHEDULED_VIRTUAL.id, sessionId = "session-vault-test")
             val histEvents = db.historicalEventRecordDao().observeRecent(10).first()
             assertEquals(1, histEvents.size)
             assertEquals("Real Madrid", histEvents[0].homeTeamRaw)
@@ -81,7 +81,7 @@ class Phase4VaultTest {
                   ]
                 }
             """.trimIndent()
-            pipeline.processAcquiredPayload("sportybet", "AUTHORIZED_API", payload2, "https://api.example.com/v2", VirtualCategory.SCHEDULED_VIRTUAL.id)
+            pipeline.processAcquiredPayload("sportybet", "AUTHORIZED_API", payload2, "https://api.example.com/v2", VirtualCategory.SCHEDULED_VIRTUAL.id, sessionId = "session-vault-test")
 
             val updatedHist = db.historicalEventRecordDao().observeRecent(10).first().single()
             assertEquals(2, updatedHist.observationCount)
@@ -89,6 +89,7 @@ class Phase4VaultTest {
 
             val observations = db.historicalObservationDao().getForEvent(updatedHist.historicalEventId)
             assertEquals(2, observations.size)
+            assertTrue("Each observation must retain the acquisition session", observations.all { it.sessionId == "session-vault-test" })
             assertEquals(0, observations[0].homeScore)
             assertEquals(1, observations[1].homeScore)
             assertEquals("https://api.example.com/v2", observations[1].sourceReference)
