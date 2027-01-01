@@ -426,17 +426,26 @@ class OmegaDatabaseMigrationTest {
                 },
                 urlValidator = SourceUrlValidator(allowLoopbackForTests = true)
             )
-            val result = coordinator.commitManualImport(
-                platformId = "betking",
-                categoryId = VirtualCategory.SCHEDULED_VIRTUAL.id,
-                format = "CSV",
-                sourceLabel = "rollback_test.csv",
-                rawContent = payload,
-                actorUid = "uid-analyst",
-                actorRole = UserRole.ANALYST,
-                auditCallback = { _, _, _, _, _ -> }
+            var forcedFailure: Throwable? = null
+            try {
+                coordinator.commitManualImport(
+                    platformId = "betking",
+                    categoryId = VirtualCategory.SCHEDULED_VIRTUAL.id,
+                    format = "CSV",
+                    sourceLabel = "rollback_test.csv",
+                    rawContent = payload,
+                    actorUid = "uid-analyst",
+                    actorRole = UserRole.ANALYST,
+                    auditCallback = { _, _, _, _, _ -> }
+                )
+            } catch (error: Throwable) {
+                forcedFailure = error
+            }
+            assertTrue(
+                "A forced late write failure must escape the transaction",
+                forcedFailure is SQLiteConstraintException ||
+                    forcedFailure?.cause is SQLiteConstraintException
             )
-            assertTrue("A forced late write failure must fail the import", result.isFailure)
             assertEquals(beforeJobs, db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM import_jobs").use { c -> c.moveToFirst(); c.getInt(0) })
             assertEquals(beforeEvents, db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM normalized_events").use { c -> c.moveToFirst(); c.getInt(0) })
             assertEquals(beforeDiagnostics, db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM source_diagnostics").use { c -> c.moveToFirst(); c.getInt(0) })
