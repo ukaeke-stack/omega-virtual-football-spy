@@ -180,14 +180,14 @@ private object UnavailableCredentialVault : CredentialVault {
 }
 
 private object NoOpAcquisitionScheduler : AcquisitionScheduler {
-    override fun schedulePeriodicPlatformCheck(
+    override suspend fun schedulePeriodicPlatformCheck(
         platformId: String,
         intervalMinutes: Int,
         sessionId: String?,
         verifyData: Boolean
     ): String = "noop-periodic-$platformId"
 
-    override fun enqueueImmediatePlatformCheck(
+    override suspend fun enqueueImmediatePlatformCheck(
         platformId: String,
         sessionId: String?,
         verifyData: Boolean
