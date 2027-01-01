@@ -748,88 +748,110 @@ class OmegaAcquisitionCoordinator(
                 createdAtMs = now,
                 completedAtMs = now
             )
-            localDb.importJobDao().upsert(failedJob)
+            localDb.withTransaction {
+                localDb.importJobDao().upsert(failedJob)
+            }
             auditCallback("MANUAL_IMPORT_REJECTED", "IMPORT_JOB", importId, "FAILED", failedJob.errorReport.take(240))
             return Result.failure(IllegalArgumentException(preview.errors.firstOrNull() ?: "Import validation failed."))
         }
 
-        val finalStatus = if (preview.errors.isEmpty()) ImportJobStatus.COMPLETED else ImportJobStatus.PARTIAL
-        val invalidCount = (preview.totalRows - preview.validRows.size - preview.duplicateRowCount).coerceAtLeast(0)
-        val job = ImportJobEntity(
-            importId = importId,
-            platformId = platformId,
-            categoryId = categoryId,
-            format = preview.format,
-            sourceLabel = preview.sourceLabel,
-            jobStatus = finalStatus.name,
-            totalRows = preview.totalRows,
-            validRows = preview.validRows.size,
-            duplicateRows = preview.duplicateRowCount,
-            invalidRows = invalidCount,
-            contentSha256 = preview.contentSha256,
-            errorReport = preview.errors.joinToString("\n").take(2000),
-            previewJson = preview.previewJson,
-            importedByUid = actorUid,
-            createdAtMs = now,
-            completedAtMs = now
-        )
-        localDb.importJobDao().upsert(job)
-
-        localDb.platformDao().upsert(
-            platform.copy(
-                connectionStatus = PlatformConnectionStatus.DATA_VERIFIED.name,
-                lastSuccessfulObservationMs = now,
-                lastAttemptedObservationMs = now,
-                dataAvailability = "MANUAL_IMPORT_VERIFIED",
-                dataQualityScore = if (finalStatus == ImportJobStatus.COMPLETED) 100 else 80,
-                reliabilityScore = maxOf(platform.reliabilityScore, 85),
-                latestError = null,
-                updatedAtMs = now
-            )
-        )
-
-        val pipelineRes = eventPipeline.processManualImportRows(
-            platformId = platformId,
-            categoryId = categoryId,
-            format = preview.format,
-            sourceLabel = preview.sourceLabel,
-            rows = preview.validRows,
-            observedAtMs = now
-        )
-
-        localDb.sourceDiagnosticDao().insert(
-            SourceDiagnosticEntity(
-                diagnosticId = "diag-${UUID.randomUUID().toString().take(10)}",
-                platformId = platformId,
-                diagnosticType = "MANUAL_IMPORT_${preview.format}",
-                severity = if (finalStatus == ImportJobStatus.COMPLETED && pipelineRes.recordsRejected == 0) {
-                    ActivitySeverity.SUCCESS.name
-                } else {
-                    ActivitySeverity.WARNING.name
-                },
-                payloadFingerprint = preview.contentSha256,
-                message = "Validated ${preview.validRows.size}/${preview.totalRows} row(s) from ${preview.sourceLabel}; normalized ${pipelineRes.recordsNormalized} (${pipelineRes.recordsVerified} verified, ${pipelineRes.recordsPartiallyVerified} partial, ${pipelineRes.recordsDuplicated} duplicate, ${pipelineRes.recordsRequiringReview} review, ${pipelineRes.recordsRejected} rejected).",
-                createdAtMs = now
-            )
-        )
-
-        localDb.systemActivityDao().insert(
-            SystemActivityEntity(
-                activityId = "act-${UUID.randomUUID().toString().take(8)}",
-                activityType = "MANUAL_IMPORT_COMMITTED",
+        // The import job, Phase 3 event writes, platform status and audit-facing
+        // local records form one unit. A failure at any point must leave none of
+        // the import's success state committed.
+        val committed = localDb.withTransaction {
+            val pipelineRes = eventPipeline.processManualImportRows(
                 platformId = platformId,
                 categoryId = categoryId,
-                summary = "${platform.name}: ${preview.validRows.size}/${preview.totalRows} ${preview.format} row(s) imported -> ${pipelineRes.recordsNormalized} normalized (${pipelineRes.recordsVerified} verified, ${pipelineRes.recordsDuplicated} duplicate).",
-                severity = ActivitySeverity.SUCCESS.name,
-                createdAtMs = now
+                format = preview.format,
+                sourceLabel = preview.sourceLabel,
+                rows = preview.validRows,
+                observedAtMs = now
             )
-        )
 
+            val acceptedEventCount = pipelineRes.recordsVerified +
+                pipelineRes.recordsPartiallyVerified + pipelineRes.recordsDuplicated
+            val requiresReview = pipelineRes.recordsRequiringReview > 0 || pipelineRes.recordsRejected > 0
+            val finalStatus = if (preview.errors.isEmpty() && !requiresReview) {
+                ImportJobStatus.COMPLETED
+            } else {
+                ImportJobStatus.PARTIAL
+            }
+            val invalidCount = (preview.totalRows - preview.validRows.size - preview.duplicateRowCount).coerceAtLeast(0)
+            val job = ImportJobEntity(
+                importId = importId,
+                platformId = platformId,
+                categoryId = categoryId,
+                format = preview.format,
+                sourceLabel = preview.sourceLabel,
+                jobStatus = finalStatus.name,
+                totalRows = preview.totalRows,
+                validRows = preview.validRows.size,
+                duplicateRows = preview.duplicateRowCount,
+                invalidRows = invalidCount,
+                contentSha256 = preview.contentSha256,
+                errorReport = (preview.errors + listOfNotNull(pipelineRes.errorSummary)).joinToString("\n").take(2000),
+                previewJson = preview.previewJson,
+                importedByUid = actorUid,
+                createdAtMs = now,
+                completedAtMs = now
+            )
+            localDb.importJobDao().upsert(job)
+
+            val verified = acceptedEventCount > 0
+            val updatedPlatform = platform.copy(
+                connectionStatus = if (verified) PlatformConnectionStatus.DATA_VERIFIED.name
+                    else PlatformConnectionStatus.HTTP_REACHABLE.name,
+                lastSuccessfulObservationMs = if (verified) now else platform.lastSuccessfulObservationMs,
+                lastAttemptedObservationMs = now,
+                dataAvailability = if (verified) "MANUAL_IMPORT_VERIFIED" else "MANUAL_IMPORT_REVIEW_REQUIRED",
+                dataQualityScore = when {
+                    !verified -> 0
+                    finalStatus == ImportJobStatus.COMPLETED -> 100
+                    else -> 80
+                },
+                reliabilityScore = if (verified) maxOf(platform.reliabilityScore, 85) else platform.reliabilityScore,
+                latestError = if (verified && !requiresReview) null
+                    else (pipelineRes.errorSummary ?: "Imported rows did not pass full Phase 3 verification.").take(240),
+                updatedAtMs = now
+            )
+            localDb.platformDao().upsert(updatedPlatform)
+
+            localDb.sourceDiagnosticDao().insert(
+                SourceDiagnosticEntity(
+                    diagnosticId = "diag-${UUID.randomUUID().toString().take(10)}",
+                    platformId = platformId,
+                    diagnosticType = "MANUAL_IMPORT_${preview.format}",
+                    severity = if (verified && finalStatus == ImportJobStatus.COMPLETED) {
+                        ActivitySeverity.SUCCESS.name
+                    } else {
+                        ActivitySeverity.WARNING.name
+                    },
+                    payloadFingerprint = preview.contentSha256,
+                    message = "Validated ${preview.validRows.size}/${preview.totalRows} row(s) from ${preview.sourceLabel}; normalized ${pipelineRes.recordsNormalized} (${pipelineRes.recordsVerified} verified, ${pipelineRes.recordsPartiallyVerified} partial, ${pipelineRes.recordsDuplicated} duplicate, ${pipelineRes.recordsRequiringReview} review, ${pipelineRes.recordsRejected} rejected).",
+                    createdAtMs = now
+                )
+            )
+
+            localDb.systemActivityDao().insert(
+                SystemActivityEntity(
+                    activityId = "act-${UUID.randomUUID().toString().take(8)}",
+                    activityType = "MANUAL_IMPORT_COMMITTED",
+                    platformId = platformId,
+                    categoryId = categoryId,
+                    summary = "${platform.name}: ${preview.validRows.size}/${preview.totalRows} ${preview.format} row(s) imported -> ${pipelineRes.recordsNormalized} normalized (${pipelineRes.recordsVerified} verified, ${pipelineRes.recordsDuplicated} duplicate, ${pipelineRes.recordsRequiringReview} review, ${pipelineRes.recordsRejected} rejected).",
+                    severity = if (verified && finalStatus == ImportJobStatus.COMPLETED) ActivitySeverity.SUCCESS.name else ActivitySeverity.WARNING.name,
+                    createdAtMs = now
+                )
+            )
+            Triple(job, updatedPlatform, pipelineRes)
+        }
+
+        val (job, _, pipelineRes) = committed
         auditCallback(
             "MANUAL_IMPORT_COMMITTED",
             "IMPORT_JOB",
             importId,
-            finalStatus.name,
+            job.jobStatus,
             "Platform=$platformId; Format=${preview.format}; Valid=${preview.validRows.size}/${preview.totalRows}; Normalized=${pipelineRes.recordsNormalized}; Verified=${pipelineRes.recordsVerified}"
         )
         return Result.success(job)
