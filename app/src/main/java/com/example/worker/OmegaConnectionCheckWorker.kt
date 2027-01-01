@@ -294,13 +294,12 @@ class OmegaConnectionCheckWorker(
     ) {
         db.withTransaction {
             val now = System.currentTimeMillis()
-            val platform = db.platformDao().getById(platformId) ?: return@withTransaction
+            val platform = db.platformDao().getById(platformId)
+                ?: throw IllegalStateException("Platform '$platformId' was removed before acquisition persistence.")
             val method = IntegrationMethod.fromRaw(config.integrationMethod.ifBlank { platform.integrationType })
-            val activeSession = if (sessionId != null) {
-                db.observationSessionDao().getById(sessionId)
-            } else {
-                db.observationSessionDao().getOpenSessionForPlatform(platformId)
-            }
+            // A worker without an explicit session ID is unscoped. Do not attach
+            // its in-flight response to a session created after the request began.
+            val activeSession = sessionId?.let { db.observationSessionDao().getById(it) }
 
             // Validate and persist extracted events before publishing DATA_VERIFIED
             // to the platform row or connection history. A Phase 3 persistence failure
