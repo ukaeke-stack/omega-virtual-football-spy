@@ -256,16 +256,30 @@ class PermittedWebObservationConnector(
             val latency = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
             val code = resp.code
             if (code !in 200..299) {
+                val status = when {
+                    code == 401 -> PlatformConnectionStatus.AUTHENTICATION_REQUIRED
+                    code == 403 -> PlatformConnectionStatus.ACCESS_RESTRICTED
+                    code == 429 || code in 500..599 -> PlatformConnectionStatus.TEMPORARILY_UNAVAILABLE
+                    else -> PlatformConnectionStatus.ERROR
+                }
                 return AcquisitionCheckResult(
-                    resultingStatus = if (code == 403) PlatformConnectionStatus.ACCESS_RESTRICTED else PlatformConnectionStatus.ERROR,
-                    websiteReachable = code == 401 || code == 403,
+                    resultingStatus = status,
+                    websiteReachable = code in 200..599,
                     endpointReachable = false,
                     authSucceeded = false,
                     relevantDataRetrieved = false,
                     validationPassed = false,
                     httpCode = code,
                     latencyMs = latency,
-                    message = "$platformName GET observation returned HTTP $code.",
+                    message = when (status) {
+                        PlatformConnectionStatus.AUTHENTICATION_REQUIRED ->
+                            "$platformName GET observation requires authentication (HTTP 401); no login bypass was attempted."
+                        PlatformConnectionStatus.ACCESS_RESTRICTED ->
+                            "$platformName GET observation was access-restricted (HTTP 403); restriction respected."
+                        PlatformConnectionStatus.TEMPORARILY_UNAVAILABLE ->
+                            "$platformName GET observation is temporarily unavailable (HTTP $code)."
+                        else -> "$platformName GET observation returned HTTP $code."
+                    },
                     failureReason = "HTTP $code"
                 )
             }
