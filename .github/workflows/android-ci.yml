@@ -96,6 +96,64 @@ jobs:
             echo "Skipping APK publication: real Firebase configuration and stable signing secrets are not all configured."
           fi
 
+      - name: Validate Firebase configuration and stable signing certificate
+        if: steps.distributable.outputs.ready == 'true'
+        shell: bash
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.OMEGA_GOOGLE_SERVICES_JSON }}
+          FIREBASE_APPLET_CONFIG_XML: ${{ secrets.OMEGA_FIREBASE_APPLET_CONFIG_XML }}
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.OMEGA_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GOOGLE_SERVICES_JSON" > /tmp/omega-google-services.json
+          printf '%s' "$FIREBASE_APPLET_CONFIG_XML" > /tmp/omega-firebase-config.xml
+          printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 --decode > /tmp/omega-debug.keystore
+          python3 - <<'PY'
+          import json
+          import os
+          import xml.etree.ElementTree as ET
+
+          with open("/tmp/omega-google-services.json", encoding="utf-8") as f:
+              config = json.load(f)
+          project_id = config.get("project_info", {}).get("project_id", "")
+          if not project_id or "your-" in project_id.lower() or "placeholder" in project_id.lower():
+              raise SystemExit("Firebase project_id is missing or still a placeholder.")
+          clients = config.get("client", [])
+          app = next((c for c in clients if c.get("client_info", {}).get("android_client_info", {}).get("package_name") == "com.aistudio.omegavfs.qxtmkr"), None)
+          if app is None:
+              raise SystemExit("google-services.json has no Android client for the required application ID.")
+          api_keys = app.get("api_key", [])
+          if not api_keys or not api_keys[0].get("current_key") or "YOUR_" in api_keys[0]["current_key"]:
+              raise SystemExit("Firebase Android API key is missing or still a placeholder.")
+          oauth = app.get("oauth_client", [])
+          web = [c for c in oauth if c.get("client_type") == 3]
+          android = [c for c in oauth if c.get("client_type") == 1]
+          if not web or not web[0].get("client_id") or "YOUR_" in web[0]["client_id"]:
+              raise SystemExit("A real Web OAuth client (client_type 3) is required for Google sign-in.")
+          if not android or not android[0].get("client_id") or "YOUR_" in android[0]["client_id"]:
+              raise SystemExit("An Android OAuth client (client_type 1) is required.")
+          cert_hash = android[0].get("android_info", {}).get("certificate_hash", "").replace(":", "").lower()
+          if len(cert_hash) != 40 or any(ch not in "0123456789abcdef" for ch in cert_hash):
+              raise SystemExit("Android OAuth certificate_hash must be a 40-character SHA-1 fingerprint.")
+          root = ET.parse("/tmp/omega-firebase-config.xml").getroot()
+          if root.tag != "resources":
+              raise SystemExit("Firebase applet XML must have a resources root.")
+          db = root.find("./string[@name='firestore_database_id']")
+          if db is None or not (db.text or "").strip() or "your-" in db.text.lower():
+              raise SystemExit("firestore_database_id is missing or still a placeholder.")
+          with open("/tmp/omega-expected-sha1", "w", encoding="ascii") as f:
+              f.write(cert_hash)
+          print("Firebase JSON/XML structure and required OAuth clients validated.")
+          PY
+          keytool -list -v -keystore /tmp/omega-debug.keystore -storepass android -alias androiddebugkey > /tmp/omega-keystore-info.txt
+          ACTUAL_SHA1="$(awk -F': ' '/SHA1:/{gsub(":","",$2); print tolower($2); exit}' /tmp/omega-keystore-info.txt)"
+          EXPECTED_SHA1="$(cat /tmp/omega-expected-sha1)"
+          if [ -z "$ACTUAL_SHA1" ] || [ "$ACTUAL_SHA1" != "$EXPECTED_SHA1" ]; then
+            echo "The stable debug keystore SHA-1 does not match the Android OAuth certificate registered in Firebase."
+            exit 1
+          fi
+          echo "Signing certificate SHA-1 matches the Firebase Android OAuth client."
+
       - name: Assemble configured debug APK
         if: steps.distributable.outputs.ready == 'true'
         shell: bash
