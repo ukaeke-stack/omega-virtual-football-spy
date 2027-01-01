@@ -1,6 +1,7 @@
 package com.example
 
 import android.content.Context
+import android.os.Looper
 import android.database.sqlite.SQLiteConstraintException
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -43,6 +44,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -52,6 +54,8 @@ class OmegaDatabaseMigrationTest {
     @Before
     fun resetDatabase() {
         OmegaDatabase.resetForTests(ApplicationProvider.getApplicationContext())
+        // Drain Room multi-instance invalidation service callbacks after closing the prior test database.
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
     }
 
     @get:Rule
