@@ -509,37 +509,102 @@ class OmegaConnectionCheckWorker(
 }
 
 /**
- * Repairs unfinished Room rows using WorkManager's persisted state.
+ * Reconciles unfinished Room rows against WorkManager's durable state.
  * Missing WorkInfo is deliberately left untouched: WorkManager may have pruned
  * it, and absence alone is not proof that the work failed or was cancelled.
+ * Conditional DAO updates make this safe to run repeatedly and alongside workers.
+ *
+ * @return number of task-history rows whose persisted state changed.
  */
 internal suspend fun reconcilePendingAcquisitionTasks(
     db: OmegaDatabase,
     workManager: WorkManager,
     nowMs: Long
-) = withContext(Dispatchers.IO) {
+): Int = withContext(Dispatchers.IO) {
     val dao = db.acquisitionTaskHistoryDao()
-    val pending = dao.getAllPending()
-    for (task in pending) {
-        val workUuid = runCatching { UUID.fromString(task.workRequestId) }.getOrNull() ?: continue
-        val info = runCatching { workManager.getWorkInfoById(workUuid).get() }.getOrNull() ?: continue
-        val terminal = when (info.state) {
-            androidx.work.WorkInfo.State.SUCCEEDED ->
-                Triple(AcquisitionTaskStatus.SUCCEEDED.name, "Recovered: WorkManager reports successful completion.", null)
-            androidx.work.WorkInfo.State.FAILED ->
-                Triple(AcquisitionTaskStatus.FAILED.name, "Recovered: WorkManager reports failed execution.", "Worker terminated before task history was finalized.")
-            androidx.work.WorkInfo.State.CANCELLED ->
-                Triple(AcquisitionTaskStatus.CANCELLED.name, "Recovered: WorkManager reports cancelled execution.", null)
-            else -> null
+    var changedRows = 0
+    for (task in dao.getAllPending()) {
+        val workUuid = try {
+            UUID.fromString(task.workRequestId)
+        } catch (_: IllegalArgumentException) {
+            continue
+        }
+        val info = try {
+            workManager.getWorkInfoById(workUuid).get()
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // A transient WorkManager query failure is not evidence of task failure.
+            continue
         } ?: continue
 
-        dao.completePendingTask(
-            taskId = task.taskId,
-            status = terminal.first,
-            summary = terminal.second,
-            errorMessage = terminal.third,
-            completedAtMs = nowMs
-        )
+        when (info.state) {
+            androidx.work.WorkInfo.State.ENQUEUED -> {
+                val status = if (info.runAttemptCount > 0) {
+                    AcquisitionTaskStatus.RETRY_SCHEDULED
+                } else {
+                    AcquisitionTaskStatus.ENQUEUED
+                }
+                val summary = if (info.runAttemptCount > 0) {
+                    "Recovered: WorkManager has the task enqueued for another attempt."
+                } else {
+                    "Recovered: WorkManager confirms the task is still enqueued."
+                }
+                changedRows += dao.updatePendingTaskState(
+                    taskId = task.taskId,
+                    status = status.name,
+                    summary = summary,
+                    errorMessage = null,
+                    attemptCount = info.runAttemptCount
+                )
+            }
+            androidx.work.WorkInfo.State.RUNNING -> {
+                changedRows += dao.updatePendingTaskState(
+                    taskId = task.taskId,
+                    status = AcquisitionTaskStatus.RUNNING.name,
+                    summary = "Recovered: WorkManager confirms the task is currently running.",
+                    errorMessage = null,
+                    attemptCount = info.runAttemptCount
+                )
+            }
+            androidx.work.WorkInfo.State.BLOCKED -> {
+                changedRows += dao.updatePendingTaskState(
+                    taskId = task.taskId,
+                    status = AcquisitionTaskStatus.ENQUEUED.name,
+                    summary = "Recovered: WorkManager has the task blocked pending prerequisites.",
+                    errorMessage = null,
+                    attemptCount = info.runAttemptCount
+                )
+            }
+            androidx.work.WorkInfo.State.SUCCEEDED -> {
+                changedRows += dao.completePendingTask(
+                    taskId = task.taskId,
+                    status = AcquisitionTaskStatus.SUCCEEDED.name,
+                    summary = "Recovered: WorkManager reports successful completion.",
+                    errorMessage = null,
+                    completedAtMs = nowMs
+                )
+            }
+            androidx.work.WorkInfo.State.FAILED -> {
+                changedRows += dao.completePendingTask(
+                    taskId = task.taskId,
+                    status = AcquisitionTaskStatus.FAILED.name,
+                    summary = "Recovered: WorkManager reports failed execution.",
+                    errorMessage = "Worker terminated before task history was finalized.",
+                    completedAtMs = nowMs
+                )
+            }
+            androidx.work.WorkInfo.State.CANCELLED -> {
+                changedRows += dao.completePendingTask(
+                    taskId = task.taskId,
+                    status = AcquisitionTaskStatus.CANCELLED.name,
+                    summary = "Recovered: WorkManager reports cancelled execution.",
+                    errorMessage = null,
+                    completedAtMs = nowMs
+                )
+            }
+        }
     }
+    changedRows
 }
 
