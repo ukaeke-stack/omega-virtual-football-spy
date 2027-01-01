@@ -226,6 +226,25 @@ interface AcquisitionTaskHistoryDao {
     @Query("SELECT * FROM acquisition_task_history WHERE work_request_id = :workRequestId AND completed_at_ms IS NULL ORDER BY scheduled_at_ms DESC LIMIT 1")
     suspend fun getPendingForWorkRequest(workRequestId: String): AcquisitionTaskHistoryEntity?
 
+    @Query("SELECT * FROM acquisition_task_history WHERE completed_at_ms IS NULL ORDER BY scheduled_at_ms ASC")
+    suspend fun getAllPending(): List<AcquisitionTaskHistoryEntity>
+
+    @Query("""
+        UPDATE acquisition_task_history
+        SET task_status = :status,
+            execution_summary = :summary,
+            error_message = :errorMessage,
+            completed_at_ms = :completedAtMs
+        WHERE task_id = :taskId AND completed_at_ms IS NULL
+    """)
+    suspend fun completePendingTask(
+        taskId: String,
+        status: String,
+        summary: String,
+        errorMessage: String?,
+        completedAtMs: Long
+    ): Int
+
     @Query("SELECT * FROM acquisition_task_history WHERE work_request_id = :workRequestId ORDER BY scheduled_at_ms DESC")
     suspend fun getForWorkRequest(workRequestId: String): List<AcquisitionTaskHistoryEntity>
 
