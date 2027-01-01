@@ -320,6 +320,54 @@ class PlatformConnectorTesterTest {
     }
 
     @Test
+    fun `virtual JSON-LD requires two distinct identifiable teams and deduplication preserves separate no-kickoff events`() {
+        val html = """
+            <script type="application/ld+json">
+            [
+              {
+                "@type":"SportsEvent",
+                "identifier":"virtual-1",
+                "name":"Virtual Football: Madrid White vs Munich Red",
+                "eventType":"virtual football"
+              },
+              {
+                "@type":"SportsEvent",
+                "identifier":"virtual-2",
+                "name":"Virtual Football: Madrid White vs Munich Red",
+                "eventType":"virtual football"
+              },
+              {
+                "@type":"SportsEvent",
+                "name":"Virtual Football:  vs ",
+                "eventType":"virtual football",
+                "homeTeam":"",
+                "awayTeam":""
+              },
+              {
+                "@type":"SportsEvent",
+                "name":"Virtual Football: Madrid White vs Madrid White",
+                "eventType":"virtual football",
+                "homeTeam":"Madrid White",
+                "awayTeam":"Madrid White"
+              }
+            ]
+            </script>
+        """.trimIndent()
+        val result = PermittedWebObservationConnector().evaluatePermittedHtml(
+            platformName = "Example",
+            httpCode = 200,
+            latencyMs = 9,
+            html = html,
+            previousContentHash = null,
+            sourceUrl = "https://example.org/virtual"
+        )
+        assertEquals(PlatformConnectionStatus.DATA_VERIFIED, result.resultingStatus)
+        assertEquals("Only two valid distinct events should survive extraction", 2, result.extractedItemCount)
+        assertTrue(result.rawPayload.orEmpty().contains("virtual-1"))
+        assertTrue(result.rawPayload.orEmpty().contains("virtual-2"))
+    }
+
+    @Test
     fun `permitted web connector extracts SportsEvent JSON-LD, hashes content, and respects CAPTCHA`() = runBlocking {
         val jsonLdHtml = """
             <html><head><script type="application/ld+json">
