@@ -11,16 +11,18 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 interface AcquisitionScheduler {
-    fun schedulePeriodicPlatformCheck(
+    suspend fun schedulePeriodicPlatformCheck(
         platformId: String,
         intervalMinutes: Int,
         sessionId: String? = null,
         verifyData: Boolean = true
     ): String
 
-    fun enqueueImmediatePlatformCheck(
+    suspend fun enqueueImmediatePlatformCheck(
         platformId: String,
         sessionId: String? = null,
         verifyData: Boolean = true
@@ -33,7 +35,7 @@ class OmegaWorkScheduler(
     private val context: Context
 ) : AcquisitionScheduler {
 
-    override fun schedulePeriodicPlatformCheck(
+    override suspend fun schedulePeriodicPlatformCheck(
         platformId: String,
         intervalMinutes: Int,
         sessionId: String?,
@@ -64,17 +66,16 @@ class OmegaWorkScheduler(
             .addTag("platform_$platformId")
             .build()
 
-        WorkManager.getInstance(context.applicationContext)
-            .enqueueUniquePeriodicWork(
-                uniqueName,
-                ExistingPeriodicWorkPolicy.UPDATE,
-                request
-            )
-
-        return request.id.toString()
+        val wm = WorkManager.getInstance(context.applicationContext)
+        val operation = wm.enqueueUniquePeriodicWork(
+            uniqueName,
+            ExistingPeriodicWorkPolicy.UPDATE,
+            request
+        )
+        return resolveEnqueuedWorkId(wm, uniqueName, request.id.toString(), operation)
     }
 
-    override fun enqueueImmediatePlatformCheck(
+    override suspend fun enqueueImmediatePlatformCheck(
         platformId: String,
         sessionId: String?,
         verifyData: Boolean
@@ -100,14 +101,30 @@ class OmegaWorkScheduler(
             .addTag("platform_$platformId")
             .build()
 
-        WorkManager.getInstance(context.applicationContext)
-            .enqueueUniqueWork(
-                uniqueName,
-                ExistingWorkPolicy.KEEP,
-                request
-            )
+        val wm = WorkManager.getInstance(context.applicationContext)
+        val operation = wm.enqueueUniqueWork(
+            uniqueName,
+            ExistingWorkPolicy.KEEP,
+            request
+        )
+        return resolveEnqueuedWorkId(wm, uniqueName, request.id.toString(), operation)
+    }
 
-        return request.id.toString()
+    private suspend fun resolveEnqueuedWorkId(
+        workManager: WorkManager,
+        uniqueName: String,
+        fallbackId: String,
+        operation: androidx.work.Operation
+    ): String = withContext(Dispatchers.IO) {
+        // KEEP may retain an older request, and UPDATE may update an existing
+        // periodic request. The new request ID is not necessarily the worker ID.
+        operation.result.get()
+        workManager.getWorkInfosForUniqueWork(uniqueName).get()
+            .firstOrNull {
+                it.state == androidx.work.WorkInfo.State.ENQUEUED ||
+                    it.state == androidx.work.WorkInfo.State.RUNNING ||
+                    it.state == androidx.work.WorkInfo.State.BLOCKED
+            }?.id?.toString() ?: fallbackId
     }
 
     override fun cancelPlatformWork(platformId: String) {

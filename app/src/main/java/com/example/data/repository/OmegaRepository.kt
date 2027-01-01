@@ -1,8 +1,8 @@
 package com.example.data.repository
 
 import android.content.Context
+import androidx.work.WorkManager
 import android.util.Log
-import com.example.R
 import com.example.data.domain.OmegaCommandProcessor
 import com.example.data.local.AcquisitionTaskHistoryEntity
 import com.example.data.local.AppSettingEntity
@@ -164,36 +164,31 @@ data class StorageDiagnostics(
     val databasePath: String
 )
 
-private object NoOpCredentialVault : CredentialVault {
-    private val mem = mutableMapOf<String, String>()
+private object UnavailableCredentialVault : CredentialVault {
     override fun storeSecret(alias: String, secret: String) {
-        if (secret.isBlank()) mem.remove(alias) else mem[alias] = secret.trim()
-    }
-    override fun hasSecret(alias: String): Boolean = mem.containsKey(alias)
-    override fun buildAuthHeader(alias: String, scheme: AuthScheme, headerName: String): Pair<String, String>? {
-        if (scheme == AuthScheme.NONE) return null
-        val s = mem[alias] ?: return null
-        val hdr = headerName.ifBlank { scheme.defaultHeader.ifBlank { "Authorization" } }
-        return when (scheme) {
-            AuthScheme.NONE -> null
-            AuthScheme.BEARER_TOKEN -> hdr to (if (s.startsWith("Bearer ", true)) s else "Bearer $s")
-            AuthScheme.API_KEY_HEADER -> hdr to s
-            AuthScheme.BASIC_CREDENTIALS -> hdr to (if (s.startsWith("Basic ", true)) s else "Basic $s")
+        if (secret.isNotBlank()) {
+            throw IllegalStateException("Credential Vault is not configured for this repository instance.")
         }
     }
-    override fun clearSecret(alias: String) { mem.remove(alias) }
+    override fun hasSecret(alias: String): Boolean = false
+    override fun buildAuthHeader(
+        alias: String,
+        scheme: AuthScheme,
+        headerName: String
+    ): Pair<String, String>? = null
+    override fun clearSecret(alias: String) = Unit
     override fun isHardwareKeystoreBacked(): Boolean = false
 }
 
 private object NoOpAcquisitionScheduler : AcquisitionScheduler {
-    override fun schedulePeriodicPlatformCheck(
+    override suspend fun schedulePeriodicPlatformCheck(
         platformId: String,
         intervalMinutes: Int,
         sessionId: String?,
         verifyData: Boolean
     ): String = "noop-periodic-$platformId"
 
-    override fun enqueueImmediatePlatformCheck(
+    override suspend fun enqueueImmediatePlatformCheck(
         platformId: String,
         sessionId: String?,
         verifyData: Boolean
@@ -209,17 +204,23 @@ class OmegaRepository(
     private val connectorTester: PlatformConnectorTester = PlatformConnectorTester(),
     private val dbFileProvider: () -> File? = { null },
     private val filesDirProvider: () -> File? = { null },
-    private val credentialVault: CredentialVault = NoOpCredentialVault,
+    private val credentialVault: CredentialVault = UnavailableCredentialVault,
     private val scheduler: AcquisitionScheduler = NoOpAcquisitionScheduler,
     private val urlValidator: SourceUrlValidator = SourceUrlValidator(),
     private val schedulePatternWork: (Long, String) -> String = { hours, scope -> "noop-pattern-${hours}h-$scope" },
     private val cancelPatternWork: () -> Unit = {},
-    private val operationalDispatcher: OperationalWorkDispatcher = NoOpOperationalWorkDispatcher
+    private val operationalDispatcher: OperationalWorkDispatcher = NoOpOperationalWorkDispatcher,
+    private val acquisitionWorkManager: WorkManager? = null
 ) {
     constructor(context: Context) : this(
         localDb = OmegaDatabase.getInstance(context.applicationContext),
         firestore = FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
+            context.applicationContext.resources.getIdentifier(
+                "firestore_database_id", "string", context.applicationContext.packageName
+            ).let { resourceId ->
+                if (resourceId != 0) context.applicationContext.getString(resourceId)
+                else "(default)"
+            }
         ),
         dbFileProvider = {
             context.applicationContext.getDatabasePath(OmegaDatabase.DATABASE_NAME)
@@ -236,7 +237,8 @@ class OmegaRepository(
         cancelPatternWork = {
             PatternAnalysisWorker.cancelPeriodic(context.applicationContext)
         },
-        operationalDispatcher = WorkManagerOperationalDispatcher(context.applicationContext)
+        operationalDispatcher = WorkManagerOperationalDispatcher(context.applicationContext),
+        acquisitionWorkManager = WorkManager.getInstance(context.applicationContext)
     )
 
     private val acquisitionCoordinator = OmegaAcquisitionCoordinator(
@@ -2518,6 +2520,27 @@ class OmegaRepository(
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
         }.timeInMillis
+    }
+
+    /**
+     * Reconciles unfinished acquisition history against WorkManager after the
+     * authenticated workstation is opened. Missing/pruned work records remain
+     * pending for manual inspection rather than being falsely marked failed.
+     */
+    suspend fun reconcilePendingAcquisitionTasks(): Int {
+        val manager = acquisitionWorkManager ?: return 0
+        return try {
+            com.example.worker.reconcilePendingAcquisitionTasks(
+                db = localDb,
+                workManager = manager,
+                nowMs = System.currentTimeMillis()
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w(TAG, "Acquisition task recovery could not complete; pending rows were preserved.", error)
+            0
+        }
     }
 
     suspend fun runSystemHealthCheck(): com.example.data.security.SystemHealthSnapshot =

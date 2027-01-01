@@ -62,6 +62,51 @@ class Phase11SecurityReliabilityTest {
             .allowMainThreadQueries()
             .build()
 
+    @Test
+    fun `source URL validation rejects internal destinations and guarded DNS blocks loopback`() {
+        val validator = SourceUrlValidator()
+        assertFalse(validator.validateRequired("https://127.0.0.1/private").isValid)
+        assertFalse(validator.validateRequired("https://10.20.30.40/api").isValid)
+        assertFalse(validator.validateRequired("https://192.0.2.10/api").isValid)
+        assertFalse(validator.validateRequired("http://example.com/api").isValid)
+
+        var blockedLocalhost = false
+        try {
+            validator.safeDns().lookup("localhost")
+        } catch (_: java.net.UnknownHostException) {
+            blockedLocalhost = true
+        }
+        assertTrue("OkHttp DNS policy must reject loopback answers", blockedLocalhost)
+
+        val mixedDns = object : okhttp3.Dns {
+            override fun lookup(hostname: String): List<java.net.InetAddress> = listOf(
+                java.net.InetAddress.getByName("93.184.216.34"),
+                java.net.InetAddress.getByName("127.0.0.1")
+            )
+        }
+        var blockedMixedAnswer = false
+        try {
+            validator.safeDns(mixedDns).lookup("mixed.example")
+        } catch (_: java.net.UnknownHostException) {
+            blockedMixedAnswer = true
+        }
+        assertTrue("Mixed public/private DNS answers must be rejected", blockedMixedAnswer)
+
+        assertFalse("Carrier-grade NAT literal must be rejected", validator.validateRequired("https://100.64.0.1/feed").isValid)
+        assertFalse("IETF special-purpose IPv4 block must be rejected", validator.validateRequired("https://192.0.1.1/feed").isValid)
+        val specialRangeDns = object : okhttp3.Dns {
+            override fun lookup(hostname: String): List<java.net.InetAddress> =
+                listOf(java.net.InetAddress.getByName("100.64.0.1"))
+        }
+        var blockedSpecialRange = false
+        try {
+            validator.safeDns(specialRangeDns).lookup("special-range.example")
+        } catch (_: java.net.UnknownHostException) {
+            blockedSpecialRange = true
+        }
+        assertTrue("DNS policy must reject carrier-grade NAT answers", blockedSpecialRange)
+    }
+
     private suspend fun seedBasics(db: OmegaDatabase) {
         val now = System.currentTimeMillis()
         db.virtualCategoryDao().insertAllIgnore(
@@ -133,7 +178,7 @@ class Phase11SecurityReliabilityTest {
     @Test
     fun `credential vault encrypts clears all secrets and redacts jwt cookies and api keys`() {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
-        val vault = OmegaCredentialVault(ctx)
+        val vault = OmegaCredentialVault.forTests(ctx)
         vault.storeSecret("cred_alpha", "tok_secret_value_123")
         vault.storeSecret("cred_beta", "key_secret_value_456")
         assertTrue(vault.hasSecret("cred_alpha"))
@@ -165,6 +210,10 @@ class Phase11SecurityReliabilityTest {
         assertFalse(strict.validateRequired("https://[fc00::1]/ula").isValid)
         assertFalse(strict.validateRequired("https://[fe80::1]/linklocal").isValid)
         assertFalse(strict.validateRequired("https://[::ffff:127.0.0.1]/mapped").isValid)
+        assertFalse(strict.validateRequired("https://[::ffff:192.0.2.1]/mapped-documentation").isValid)
+        assertFalse(strict.validateRequired("https://[2001:1::1]/ietf-special").isValid)
+        assertFalse(strict.validateRequired("https://[2002::1]/six-to-four").isValid)
+        assertTrue(strict.validateRequired("https://[2001:4860:4860::8888]/global").isValid)
         assertFalse(strict.validateRequired("https://2130706433/decimal").isValid)
         assertFalse(strict.validateRequired("https://metadata.google.internal/computeMetadata/v1/").isValid)
         assertFalse(strict.validateRequired("https://user:pass@api.example.com/feed").isValid)
@@ -279,10 +328,17 @@ class Phase11SecurityReliabilityTest {
 
     @Test
     fun `bounded response reader and jittered retry policy behave safely`() = runBlocking {
-        val hugePayload = "A".repeat(100_000)
-        val body = hugePayload.toResponseBody("text/plain".toMediaType())
-        val truncated = readBoundedBodyString(body, maxBytes = 4096)
-        assertEquals(4096, truncated.length)
+        val exactLimit = "A".repeat(4096).toResponseBody("text/plain".toMediaType())
+        assertEquals(4096, readBoundedBodyString(exactLimit, maxBytes = 4096).length)
+
+        val oversized = "A".repeat(4097).toResponseBody("text/plain".toMediaType())
+        var rejectedOversizedBody = false
+        try {
+            readBoundedBodyString(oversized, maxBytes = 4096)
+        } catch (e: java.io.IOException) {
+            rejectedOversizedBody = e.message?.contains("safety limit") == true
+        }
+        assertTrue("Oversized HTTP responses must be rejected, not truncated", rejectedOversizedBody)
 
         var attempts = 0
         val res = NetworkRetryPolicy.executeWithRetry(

@@ -23,6 +23,12 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isVerifiedSignedIn() {
+      return isSignedIn() &&
+        ('email_verified' in request.auth.token) &&
+        request.auth.token.email_verified == true;
+    }
+
     function isBootstrappedAdmin() {
       return isSignedIn() &&
         ('email_verified' in request.auth.token) &&
@@ -33,14 +39,15 @@ service cloud.firestore {
 
     function isSuperAdmin() {
       return isBootstrappedAdmin() ||
-        (isSignedIn() &&
+        (isVerifiedSignedIn() &&
          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'SUPER_ADMINISTRATOR');
     }
 
     function isAdmin() {
       return isBootstrappedAdmin() ||
-        (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+        (isVerifiedSignedIn() &&
+         exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
     }
 
     // 3. Entity validation helpers

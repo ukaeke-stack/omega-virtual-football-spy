@@ -36,7 +36,11 @@ object HistoricalVaultManager {
 
             val existingHist = historicalDao.getByNormalizedId(normalizedEvent.normalizedEventId)
             val histEventId = existingHist?.historicalEventId ?: "hist-${UUID.randomUUID().toString().take(12)}"
-            val seq = (existingHist?.observationCount ?: 0) + 1
+            // The observation table is the source of truth for sequence allocation.
+            // The denormalized event counter may be stale after older versions or recovery.
+            val priorObservations = existingHist?.let { obsDao.getForEvent(histEventId) }.orEmpty()
+            val seq = (priorObservations.maxOfOrNull { it.observationSequence } ?: 0) + 1
+            val observationCount = priorObservations.size + 1
 
             val histRecord = HistoricalEventRecordEntity(
                 historicalEventId = histEventId,
@@ -62,7 +66,7 @@ object HistoricalVaultManager {
                 sourceReference = normalizedEvent.sourceReference,
                 rawPayload = normalizedEvent.rawPayload,
                 rawPayloadSha256 = normalizedEvent.rawPayloadSha256,
-                observationCount = seq,
+                observationCount = observationCount,
                 archivedAtMs = now
             )
             historicalDao.upsert(histRecord)
@@ -204,6 +208,9 @@ object HistoricalVaultManager {
     }
 
     suspend fun runIntegrityCheck(db: OmegaDatabase): HistoricalIntegrityReportEntity {
+        // Keep all counts, pages and observation chronology in one read/write
+        // transaction so concurrent acquisitions cannot produce a mixed-time report.
+        return db.withTransaction {
         val now = System.currentTimeMillis()
         val totalChecked = db.historicalEventRecordDao().getTotalCount()
         val groupedCounts = db.historicalObservationDao().getObservationCountsGrouped()
@@ -211,28 +218,46 @@ object HistoricalVaultManager {
 
         // Page through historical records instead of issuing N+1 per-event queries
         var missingObs = 0
+        var observationCountMismatch = 0
         var offset = 0
         while (offset < totalChecked) {
             val page = db.historicalEventRecordDao().getPage(EXPORT_PAGE_SIZE, offset)
             if (page.isEmpty()) break
             page.forEach { ev ->
-                if ((groupedCounts[ev.historicalEventId] ?: 0) == 0) {
+                val actualCount = groupedCounts[ev.historicalEventId] ?: 0
+                if (actualCount == 0) {
                     missingObs++
+                }
+                if (actualCount != ev.observationCount) {
+                    observationCountMismatch++
                 }
             }
             offset += page.size
         }
 
-        // Single chronological scan across observations to detect sequence/timestamp inversions
+        // Scan in per-event sequence order. Detect duplicate/gapped sequence numbers
+        // and timestamps that move backwards relative to the preceding observation.
         val allObs = db.historicalObservationDao().getAllChronological()
         val lastSeqByEvent = mutableMapOf<String, Int>()
-        var chronoAnomaly = 0
+        val lastObservedAtByEvent = mutableMapOf<String, Long>()
+        val lastRecordedAtByEvent = mutableMapOf<String, Long>()
+        var chronoAnomaly = observationCountMismatch
         allObs.forEach { obs ->
             val prevSeq = lastSeqByEvent[obs.historicalEventId]
-            if (prevSeq != null && obs.observationSequence < prevSeq) {
+            val prevObservedAt = lastObservedAtByEvent[obs.historicalEventId]
+            val prevRecordedAt = lastRecordedAtByEvent[obs.historicalEventId]
+            if (prevSeq != null && obs.observationSequence != prevSeq + 1) {
+                chronoAnomaly++
+            }
+            if (prevObservedAt != null && obs.observedAtMs < prevObservedAt) {
+                chronoAnomaly++
+            }
+            if (prevRecordedAt != null && obs.recordedAtMs < prevRecordedAt) {
                 chronoAnomaly++
             }
             lastSeqByEvent[obs.historicalEventId] = obs.observationSequence
+            lastObservedAtByEvent[obs.historicalEventId] = obs.observedAtMs
+            lastRecordedAtByEvent[obs.historicalEventId] = obs.recordedAtMs
         }
 
         val conflictSource = db.eventDiscrepancyRecordDao().getAll().count { !it.isResolved }
@@ -249,7 +274,8 @@ object HistoricalVaultManager {
             generatedAtMs = now
         )
         db.historicalIntegrityReportDao().insert(report)
-        return report
+        report
+        }
     }
 
     suspend fun exportHistoricalData(

@@ -7,6 +7,7 @@ import com.example.data.local.EventProcessingHistoryEntity
 import com.example.data.local.EventVerificationRecordEntity
 import com.example.data.local.NormalizedEventEntity
 import com.example.data.local.OmegaDatabase
+import com.example.data.model.ObservationSessionStatus
 import com.example.data.local.SourceEventMappingEntity
 import com.example.data.local.SystemActivityEntity
 import com.example.data.model.ActivitySeverity
@@ -19,6 +20,8 @@ import com.example.data.phase4.HistoricalVaultManager
 import com.example.data.remote.ValidatedImportRow
 import java.util.UUID
 import org.json.JSONArray
+
+class InactiveObservationSessionException(message: String) : IllegalStateException(message)
 
 data class ProcessingPipelineResult(
     val processingId: String,
@@ -50,7 +53,8 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
         rawPayload: String,
         sourceReference: String,
         defaultCategoryId: String? = VirtualCategory.SCHEDULED_VIRTUAL.id,
-        observedAtMs: Long = System.currentTimeMillis()
+        observedAtMs: Long = System.currentTimeMillis(),
+        sessionId: String? = null
     ): ProcessingPipelineResult {
         val identified = when (IntegrationMethod.fromRaw(acquisitionMethod)) {
             IntegrationMethod.PERMITTED_WEB_OBSERVATION ->
@@ -76,7 +80,8 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
             categoryIdHint = defaultCategoryId,
             acquisitionMethod = acquisitionMethod,
             sourceReference = sourceReference,
-            identifiedEvents = identified
+            identifiedEvents = identified,
+            sessionId = sessionId
         )
     }
 
@@ -111,12 +116,28 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
         acquisitionMethod: String,
         sourceReference: String,
         identifiedEvents: List<IdentifiedEvent>,
-        simulateFailureAfterFirstInsert: Boolean = false
+        simulateFailureAfterFirstInsert: Boolean = false,
+        sessionId: String? = null
     ): ProcessingPipelineResult {
         val startedAt = System.currentTimeMillis()
         val processingId = "proc-${UUID.randomUUID().toString().take(10)}"
 
         return db.withTransaction {
+            // A session-scoped acquisition is valid only while its session is ACTIVE.
+            // Check inside the same transaction as event + vault writes so cancellation
+            // and persistence have a deterministic database ordering.
+            if (sessionId != null) {
+                val session = db.observationSessionDao().getById(sessionId)
+                if (session == null ||
+                    session.platformId != platformId ||
+                    session.categoryId != categoryIdHint ||
+                    session.sessionStatus != ObservationSessionStatus.ACTIVE.name
+                ) {
+                    throw InactiveObservationSessionException(
+                        "Observation session $sessionId is missing, belongs to another platform, or is not ACTIVE."
+                    )
+                }
+            }
             val knownPlatforms = db.platformDao().getAll().associateBy { it.platformId }
             val categoryEventsCache = mutableMapOf<String, MutableList<NormalizedEventEntity>>()
 
@@ -168,8 +189,22 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
                     when (dupOutcome.duplicateType) {
                         DuplicateType.EXACT_SOURCE_DUPLICATE,
                         DuplicateType.CONTENT_DUPLICATE -> {
-                            duplicatedCount++
                             val existingId = dupOutcome.matchedEventId!!
+                            val existing = categoryList.firstOrNull { it.normalizedEventId == existingId }
+                                ?: db.normalizedEventDao().getById(existingId)
+
+                            // A byte-for-byte duplicate is not proof of valid data by itself.
+                            // Only an existing event that already passed verification can
+                            // contribute to a successful source retrieval. Rejected or
+                            // review-pending rows must never promote a connector to DATA_VERIFIED.
+                            when {
+                                verification.status == EventVerificationStatus.REJECTED -> rejectedCount++
+                                existing?.verificationStatus == EventVerificationStatus.VERIFIED.name ||
+                                    existing?.verificationStatus == EventVerificationStatus.PARTIALLY_VERIFIED.name -> duplicatedCount++
+                                existing?.verificationStatus == EventVerificationStatus.REQUIRES_REVIEW.name -> requiresReviewCount++
+                                else -> rejectedCount++
+                            }
+
                             db.duplicateDetectionRecordDao().insert(
                                 DuplicateDetectionRecordEntity(
                                     duplicateId = "dup-${UUID.randomUUID().toString().take(10)}",
@@ -202,6 +237,14 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
                                     eventStatusRaw = candidate.eventStatusRaw ?: existing.eventStatusRaw,
                                     eventStatusNormalized = candidate.eventStatusNormalized.name,
                                     normalizedPayload = candidate.normalizedPayloadJson,
+                                    // The current normalized row must describe the latest source
+                                    // observation. HistoricalVault archives this entity immediately
+                                    // below, so retaining the previous raw payload/reference here
+                                    // would create a false provenance record for the new observation.
+                                    rawPayload = candidate.rawPayload,
+                                    rawPayloadSha256 = candidate.rawPayloadSha256,
+                                    sourceReference = candidate.sourceReference,
+                                    acquisitionMethod = candidate.acquisitionMethod,
                                     normalizedEventChecksum = candidate.normalizedEventChecksum,
                                     verificationStatus = nextStatus,
                                     duplicateStatus = DuplicateType.REPEATED_OBSERVATION.name,
@@ -210,7 +253,7 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
                                     updatedAtMs = now
                                 )
                                 db.normalizedEventDao().upsert(updatedEntity)
-                                HistoricalVaultManager.archiveNormalizedEvent(db, updatedEntity)
+                                HistoricalVaultManager.archiveNormalizedEvent(db, updatedEntity, sessionId)
                                 val idx = categoryList.indexOfFirst { it.normalizedEventId == existingId }
                                 if (idx >= 0) categoryList[idx] = updatedEntity
 
@@ -300,7 +343,7 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
                             )
                             db.normalizedEventDao().upsert(entity)
                             if (verification.status != EventVerificationStatus.REJECTED) {
-                                HistoricalVaultManager.archiveNormalizedEvent(db, entity)
+                                HistoricalVaultManager.archiveNormalizedEvent(db, entity, sessionId)
                             }
                             categoryList.add(entity)
 
@@ -364,15 +407,12 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
                     if (simulateFailureAfterFirstInsert && index == 0) {
                         throw IllegalStateException("Simulated database failure mid-transaction for rollback verification.")
                     }
-                } catch (e: IllegalStateException) {
-                    if (simulateFailureAfterFirstInsert && e.message?.contains("Simulated database failure") == true) {
-                        throw e
-                    }
+                } catch (e: IllegalArgumentException) {
+                    // Only classify input/normalization argument failures as rejected records.
+                    // Room/SQLite and other persistence failures must escape this loop so
+                    // withTransaction rolls back the entire processing batch.
                     rejectedCount++
-                    errors.add("Item ${index + 1}: ${e.localizedMessage ?: "Normalization error"}")
-                } catch (e: Exception) {
-                    rejectedCount++
-                    errors.add("Item ${index + 1}: ${e.localizedMessage ?: "Normalization error"}")
+                    errors.add("Item ${index + 1}: ${e.localizedMessage ?: "Invalid event data"}")
                 }
             }
 
@@ -545,7 +585,14 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
                         candidateEvent.awayScore == null ||
                         candidateEvent.eventStatusNormalized == com.example.data.model.StandardEventStatus.UNKNOWN.name
                     val nextVerStatus = if (hasMissingOptional) EventVerificationStatus.PARTIALLY_VERIFIED else EventVerificationStatus.VERIFIED
-                    db.normalizedEventDao().upsert(candidateEvent.copy(verificationStatus = nextVerStatus.name, updatedAtMs = now))
+                    val reviewedCandidate = candidateEvent.copy(
+                        verificationStatus = nextVerStatus.name,
+                        updatedAtMs = now
+                    )
+                    db.normalizedEventDao().upsert(reviewedCandidate)
+                    // Keep the append-only historical vault aligned with this
+                    // verification transition, not only the mutable current row.
+                    HistoricalVaultManager.archiveNormalizedEvent(db, reviewedCandidate)
                     db.eventVerificationRecordDao().insert(
                         EventVerificationRecordEntity(
                             verificationId = "ver-${UUID.randomUUID().toString().take(10)}",

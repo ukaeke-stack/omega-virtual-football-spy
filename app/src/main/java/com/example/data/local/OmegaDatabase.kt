@@ -632,6 +632,15 @@ abstract class OmegaDatabase : RoomDatabase() {
             }
         }
 
+        /** Test-only reset to prevent file-backed Room state leaking between Robolectric tests. */
+        internal fun resetForTests(context: Context) {
+            synchronized(this) {
+                INSTANCE?.close()
+                INSTANCE = null
+                context.applicationContext.deleteDatabase(DATABASE_NAME)
+            }
+        }
+
         val MIGRATION_4_5: Migration = object : Migration(4, 5) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(

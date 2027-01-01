@@ -3,6 +3,8 @@ package com.example.data.security
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.URI
+import java.net.UnknownHostException
+import okhttp3.Dns
 
 data class UrlValidationResult(
     val isValid: Boolean,
@@ -104,13 +106,28 @@ class SourceUrlValidator(
         if (isDisallowedIpv4Literal(literal)) return true
         if (isDisallowedIpv6Literal(literal)) return true
 
-        // Check ALL resolved DNS records to prevent multi-A / DNS rebinding internal targets
-        return try {
-            val addresses = InetAddress.getAllByName(literal)
-            addresses.any { isDisallowedAddress(it) }
-        } catch (_: Exception) {
-            false
-        }
+        // Hostname DNS is checked by safeDns() immediately before the HTTP
+        // connection. Resolving here makes configuration validation network-dependent
+        // and creates a time-of-check/time-of-use gap. Literal IPs are rejected above;
+        // all DNS answers are validated at connection time by the connector. 
+        return false
+    }
+
+    private fun isDisallowedIpv4Bytes(a: Int, b: Int, c: Int, d: Int): Boolean {
+        return a == 0 ||
+            a == 10 ||
+            a == 127 ||
+            (a == 100 && b in 64..127) || // RFC 6598 shared address space
+            (a == 169 && b == 254) || // Link-local / cloud metadata
+            (a == 172 && b in 16..31) ||
+            (a == 192 && b == 0) || // IETF protocol assignments (192.0.0.0/24)
+            (a == 192 && b == 0 && c == 2) || // Documentation (redundant by design)
+            (a == 192 && b == 88 && c == 99) || // Deprecated 6to4 relay
+            (a == 192 && b == 168) ||
+            (a == 198 && b in 18..19) || // Benchmarking
+            (a == 198 && b == 51 && c == 100) || // Documentation
+            (a == 203 && b == 0 && c == 113) || // Documentation
+            (a in 224..255) // Multicast & reserved
     }
 
     private fun isDisallowedIpv4Literal(literal: String): Boolean {
@@ -118,33 +135,24 @@ class SourceUrlValidator(
             ?: return false
         val octets = ipv4Match.groupValues.drop(1).mapNotNull { it.toIntOrNull() }
         if (octets.size != 4 || octets.any { it !in 0..255 }) return true
-        val a = octets[0]
-        val b = octets[1]
-        return a == 0 ||
-            a == 10 ||
-            a == 127 ||
-            (a == 100 && b in 64..127) || // RFC 6598 CGNAT
-            (a == 169 && b == 254) || // Link-local / cloud metadata
-            (a == 172 && b in 16..31) ||
-            (a == 192 && b == 168) ||
-            (a in 224..255) // Multicast & reserved
+        return isDisallowedIpv4Bytes(
+            octets[0],
+            octets[1],
+            octets[2],
+            octets[3]
+        )
     }
 
     private fun isDisallowedIpv6Literal(literal: String): Boolean {
-        val lower = literal.lowercase()
-        if (!lower.contains(':')) return false
-        if (lower == "::1" || lower == "::") return true
-        if (lower.startsWith("fc") || lower.startsWith("fd")) return true // Unique Local fc00::/7
-        if (lower.startsWith("fe8") || lower.startsWith("fe9") || lower.startsWith("fea") || lower.startsWith("feb")) return true // Link-local fe80::/10
-        if (lower.startsWith("ff")) return true // Multicast ff00::/8
-        if (lower.startsWith("::ffff:")) {
-            val mapped = lower.removePrefix("::ffff:")
-            if (isDisallowedIpv4Literal(mapped)) return true
+        if (!literal.contains(':')) return false
+        return try {
+            isDisallowedAddress(InetAddress.getByName(literal))
+        } catch (_: Exception) {
+            true
         }
-        return false
     }
 
-    private fun isDisallowedAddress(addr: InetAddress): Boolean {
+    internal fun isDisallowedAddress(addr: InetAddress): Boolean {
         if (addr.isLoopbackAddress ||
             addr.isLinkLocalAddress ||
             addr.isSiteLocalAddress ||
@@ -155,33 +163,58 @@ class SourceUrlValidator(
         }
         val bytes = addr.address
         if (bytes.size == 4) {
-            val a = bytes[0].toInt() and 0xFF
-            val b = bytes[1].toInt() and 0xFF
-            if (a == 0 || a == 10 || a == 127) return true
-            if (a == 100 && b in 64..127) return true
-            if (a == 169 && b == 254) return true
-            if (a == 172 && b in 16..31) return true
-            if (a == 192 && b == 168) return true
-            if (a >= 224) return true
+            if (isDisallowedIpv4Bytes(
+                    bytes[0].toInt() and 0xFF,
+                    bytes[1].toInt() and 0xFF,
+                    bytes[2].toInt() and 0xFF,
+                    bytes[3].toInt() and 0xFF
+                )
+            ) return true
         } else if (bytes.size == 16) {
             val b0 = bytes[0].toInt() and 0xFF
             val b1 = bytes[1].toInt() and 0xFF
+            // Only globally routable IPv6 unicast space (2000::/3) is accepted.
+            if ((b0 and 0xE0) != 0x20) return true
+            if (b0 == 0x20 && b1 == 0x01 &&
+                (bytes[2].toInt() and 0xFF) <= 0x01
+            ) return true // 2001::/23 IETF special-purpose assignments
+            if (b0 == 0x20 && b1 == 0x02) return true // 2002::/16 6to4 transition space
+            if (b0 == 0x20 && b1 == 0x01 &&
+                (bytes[2].toInt() and 0xFF) == 0x0D &&
+                (bytes[3].toInt() and 0xFF) == 0xB8
+            ) return true // Documentation prefix 2001:db8::/32
             if ((b0 and 0xFE) == 0xFC) return true // fc00::/7 ULA
             if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true // fe80::/10
-            // IPv4-mapped IPv6 ::ffff:a.b.c.d
+            // Reject IPv4-mapped IPv6 entirely. Their embedded IPv4 address can
+            // otherwise bypass incomplete IPv4 special-purpose range checks.
             val isMappedV4 = (0..9).all { bytes[it].toInt() == 0 } &&
                 (bytes[10].toInt() and 0xFF) == 0xFF &&
                 (bytes[11].toInt() and 0xFF) == 0xFF
-            if (isMappedV4) {
-                val a = bytes[12].toInt() and 0xFF
-                val b = bytes[13].toInt() and 0xFF
-                if (a == 0 || a == 10 || a == 127 || (a == 100 && b in 64..127) ||
-                    (a == 169 && b == 254) || (a == 172 && b in 16..31) ||
-                    (a == 192 && b == 168) || a >= 224
-                ) return true
-            }
+            if (isMappedV4) return true
         }
         return addr is Inet4Address && addr.hostAddress == "169.254.169.254"
+    }
+
+
+    /**
+     * Enforces the public-address policy at the actual OkHttp DNS lookup.
+     * This closes the gap between validating a URL and the later socket connection.
+     * Mixed public/private DNS answers and lookup failures are rejected.
+     */
+    fun safeDns(delegate: Dns = Dns.SYSTEM): Dns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val addresses = try {
+                delegate.lookup(hostname)
+            } catch (error: Exception) {
+                throw UnknownHostException("Unable to verify public DNS destination for $hostname").apply {
+                    initCause(error)
+                }
+            }
+            if (addresses.isEmpty() || (!allowLoopbackForTests && addresses.any(::isDisallowedAddress))) {
+                throw UnknownHostException("DNS destination for $hostname includes a non-public address.")
+            }
+            return addresses
+        }
     }
 
     companion object {

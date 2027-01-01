@@ -251,6 +251,11 @@ fun PlatformDetailScreen(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                Text(
+                    "Recommended no-key route: observe a publicly accessible virtual-football page and extract only structured data it openly exposes. Login pages, HTTP 403/429, CAPTCHA and anti-bot challenges are respected; no hidden endpoints or bypasses are used.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = OmegaTextSecondary
+                )
                 Spacer(modifier = Modifier.height(8.dp))
                 OutlinedTextField(
                     value = apiEndpointUrl,
@@ -360,7 +365,7 @@ fun PlatformDetailScreen(
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = allowWebObservation, onCheckedChange = { allowWebObservation = it }, enabled = canEditConfig)
-                    Text("Permit Public Web Metadata Extraction", style = MaterialTheme.typography.bodySmall)
+                    Text("Permit Public Web Metadata Extraction (no login or challenge bypass)", style = MaterialTheme.typography.bodySmall)
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),

@@ -10,6 +10,7 @@ import com.example.data.model.IntegrationMethod
 import com.example.data.model.PlatformConnectionStatus
 import com.example.data.model.VirtualCategory
 import com.example.data.remote.ManualImportValidator
+import com.example.data.remote.PermittedWebObservationConnector
 import com.example.data.remote.PlatformConnectorTester
 import com.example.data.security.OmegaCredentialVault
 import com.example.data.security.SourceUrlValidator
@@ -45,6 +46,21 @@ class PlatformConnectorTesterTest {
             .build(),
         urlValidator = SourceUrlValidator(allowLoopbackForTests = true)
     )
+
+    @Test
+    fun `bounded HTTP body reader rejects truncation beyond byte limit`() {
+        val exactLimit = okhttp3.ResponseBody.create(null, "12345")
+        assertEquals("12345", com.example.data.remote.readBoundedBodyString(exactLimit, maxBytes = 5))
+
+        val oversized = okhttp3.ResponseBody.create(null, "123456")
+        var rejected = false
+        try {
+            com.example.data.remote.readBoundedBodyString(oversized, maxBytes = 5)
+        } catch (error: java.io.IOException) {
+            rejected = error.message.orEmpty().contains("safety limit")
+        }
+        assertTrue("Oversized response must be rejected, not silently truncated", rejected)
+    }
 
     @Test
     fun `blank endpoint returns NOT_CONFIGURED with false reachability and data flags`() = runBlocking {
@@ -88,6 +104,58 @@ class PlatformConnectorTesterTest {
             assertTrue(outcome.httpReachable)
             assertFalse(outcome.dataIntegrationVerified)
             assertEquals(200, outcome.httpCode)
+        }
+    }
+
+    @Test
+    fun `permitted web HEAD fallback preserves authentication and temporary failure statuses`() = runBlocking {
+        val platform = PlatformEntity(
+            "web_fallback",
+            "Example",
+            PlatformConnectionStatus.DISCONNECTED.name,
+            IntegrationMethod.PERMITTED_WEB_OBSERVATION.id
+        )
+        val config = SourceConfigEntity(
+            platformId = "web_fallback",
+            integrationMethod = IntegrationMethod.PERMITTED_WEB_OBSERVATION.id,
+            websiteUrl = "http://127.0.0.1/",
+            allowWebObservation = true
+        )
+
+        withLocalHttpServer(
+            listOf(
+                "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
+            )
+        ) { url ->
+            val outcome = tester.executeAcquisitionCheck(
+                platform,
+                config.copy(websiteUrl = url),
+                verifyData = true,
+                authHeader = null,
+                previousContentHash = null
+            )
+            assertEquals(PlatformConnectionStatus.AUTHENTICATION_REQUIRED, outcome.resultingStatus)
+            assertEquals(401, outcome.httpCode)
+            assertTrue(outcome.websiteReachable)
+            assertFalse(outcome.relevantDataRetrieved)
+        }
+
+        withLocalHttpServer(
+            listOf(
+                "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n",
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n"
+            )
+        ) { url ->
+            val outcome = tester.executeAcquisitionCheck(
+                platform,
+                config.copy(websiteUrl = url),
+                verifyData = true,
+                authHeader = null,
+                previousContentHash = null
+            )
+            assertEquals(PlatformConnectionStatus.TEMPORARILY_UNAVAILABLE, outcome.resultingStatus)
+            assertEquals(429, outcome.httpCode)
         }
     }
 
@@ -204,10 +272,106 @@ class PlatformConnectorTesterTest {
     }
 
     @Test
+    fun `explicit virtual event data attributes are extracted without guessing ordinary fixtures`() {
+        val html = """
+            <html><body>
+              <article data-omega-virtual-event="true"
+                data-event-id="vf-2026-01"
+                data-home-team="London Blue"
+                data-away-team="Manchester Red"
+                data-start-time="2026-12-31T18:00:00Z"
+                data-home-score="2"
+                data-away-score="1"></article>
+            </body></html>
+        """.trimIndent()
+        val result = PermittedWebObservationConnector().evaluatePermittedHtml(
+            platformName = "Example",
+            httpCode = 200,
+            latencyMs = 12,
+            html = html,
+            previousContentHash = null,
+            sourceUrl = "https://example.org/virtual"
+        )
+        assertEquals(PlatformConnectionStatus.DATA_VERIFIED, result.resultingStatus)
+        assertEquals(1, result.extractedItemCount)
+        assertTrue(result.rawPayload.orEmpty().contains("London Blue"))
+        assertTrue(result.rawPayload.orEmpty().contains("Manchester Red"))
+        assertTrue(result.rawPayload.orEmpty().contains("2026-12-31T18:00:00Z"))
+    }
+
+    @Test
+    fun `generic real-world SportsEvent metadata is not marked as virtual data`() {
+        val html = """
+            <script type="application/ld+json">
+            {"@type":"SportsEvent","name":"Madrid vs Munich","homeTeam":"Madrid","awayTeam":"Munich"}
+            </script>
+        """.trimIndent()
+        val result = PermittedWebObservationConnector().evaluatePermittedHtml(
+            platformName = "Example",
+            httpCode = 200,
+            latencyMs = 10,
+            html = html,
+            previousContentHash = null,
+            sourceUrl = "https://example.org/events"
+        )
+        assertEquals(PlatformConnectionStatus.HTTP_REACHABLE, result.resultingStatus)
+        assertFalse(result.relevantDataRetrieved)
+        assertEquals(0, result.extractedItemCount)
+    }
+
+    @Test
+    fun `virtual JSON-LD requires two distinct identifiable teams and deduplication preserves separate no-kickoff events`() {
+        val html = """
+            <script type="application/ld+json">
+            [
+              {
+                "@type":"SportsEvent",
+                "identifier":"virtual-1",
+                "name":"Virtual Football: Madrid White vs Munich Red",
+                "eventType":"virtual football"
+              },
+              {
+                "@type":"SportsEvent",
+                "identifier":"virtual-2",
+                "name":"Virtual Football: Madrid White vs Munich Red",
+                "eventType":"virtual football"
+              },
+              {
+                "@type":"SportsEvent",
+                "name":"Virtual Football:  vs ",
+                "eventType":"virtual football",
+                "homeTeam":"",
+                "awayTeam":""
+              },
+              {
+                "@type":"SportsEvent",
+                "name":"Virtual Football: Madrid White vs Madrid White",
+                "eventType":"virtual football",
+                "homeTeam":"Madrid White",
+                "awayTeam":"Madrid White"
+              }
+            ]
+            </script>
+        """.trimIndent()
+        val result = PermittedWebObservationConnector().evaluatePermittedHtml(
+            platformName = "Example",
+            httpCode = 200,
+            latencyMs = 9,
+            html = html,
+            previousContentHash = null,
+            sourceUrl = "https://example.org/virtual"
+        )
+        assertEquals(PlatformConnectionStatus.DATA_VERIFIED, result.resultingStatus)
+        assertEquals("Only two valid distinct events should survive extraction", 2, result.extractedItemCount)
+        assertTrue(result.rawPayload.orEmpty().contains("virtual-1"))
+        assertTrue(result.rawPayload.orEmpty().contains("virtual-2"))
+    }
+
+    @Test
     fun `permitted web connector extracts SportsEvent JSON-LD, hashes content, and respects CAPTCHA`() = runBlocking {
         val jsonLdHtml = """
             <html><head><script type="application/ld+json">
-            {"@type":"SportsEvent","name":"Madrid White vs Munich Red","homeTeam":"Madrid White","awayTeam":"Munich Red"}
+            {"@type":"SportsEvent","name":"Virtual Football: Madrid White vs Munich Red","eventType":"virtual football","homeTeam":"Madrid White","awayTeam":"Munich Red"}
             </script></head><body>Virtual Match</body></html>
         """.trimIndent()
         val captchaHtml = """<html><body><div id="cf-chl-widget">Please verify captcha challenge-platform</div></body></html>"""
@@ -229,6 +393,9 @@ class PlatformConnectorTesterTest {
             val verified = tester.executeAcquisitionCheck(platform, cfg, verifyData = true, authHeader = null, previousContentHash = null)
             assertEquals(PlatformConnectionStatus.DATA_VERIFIED, verified.resultingStatus)
             assertEquals(1, verified.extractedItemCount)
+            assertTrue(verified.websiteReachable)
+            assertFalse(verified.endpointReachable)
+            assertFalse(verified.authSucceeded)
             assertNotNull(verified.contentHash)
 
             val spa = tester.executeAcquisitionCheck(platform, cfg, verifyData = true, authHeader = null, previousContentHash = verified.contentHash)
@@ -256,11 +423,11 @@ class PlatformConnectorTesterTest {
     @Test
     fun `OmegaCredentialVault encrypts, builds headers across instances, clears, and redacts logs`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val vault1 = OmegaCredentialVault(context)
+        val vault1 = OmegaCredentialVault.forTests(context)
         vault1.storeSecret("cred_sportybet", "super-secret-omega-token")
         assertTrue(vault1.hasSecret("cred_sportybet"))
 
-        val vault2 = OmegaCredentialVault(context)
+        val vault2 = OmegaCredentialVault.forTests(context)
         val bearer = vault2.buildAuthHeader("cred_sportybet", AuthScheme.BEARER_TOKEN, "")
         assertEquals("Authorization" to "Bearer super-secret-omega-token", bearer)
 

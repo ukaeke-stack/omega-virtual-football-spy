@@ -6,9 +6,11 @@ import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.OmegaDatabase
+import com.example.data.local.ObservationSessionEntity
 import com.example.data.model.UserRole
 import com.example.data.model.VirtualCategory
 import com.example.data.phase3.EventProcessingPipeline
+import com.example.data.phase3.InactiveObservationSessionException
 import com.example.data.phase4.HistoricalVaultManager
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -33,10 +35,67 @@ class Phase4VaultTest {
         return db
     }
 
+
+    @Test
+    fun `cancelled session cannot commit acquired events or vault observations`() = runBlocking {
+        val db = newInMemoryDb()
+        try {
+            db.observationSessionDao().upsert(
+                ObservationSessionEntity(
+                    sessionId = "cancelled-session-test",
+                    platformId = "sportybet",
+                    categoryId = VirtualCategory.SCHEDULED_VIRTUAL.id,
+                    observationMethod = "AUTHORIZED_API",
+                    startedAtMs = System.currentTimeMillis(),
+                    sessionStatus = "CANCELLED",
+                    lastActivity = "CANCELLED"
+                )
+            )
+            val payload = """
+                {
+                  "events": [{
+                    "eventId": "cancelled-session-event",
+                    "categoryId": "scheduled_virtual",
+                    "homeTeam": "North City",
+                    "awayTeam": "South United",
+                    "homeScore": 1,
+                    "awayScore": 0,
+                    "eventStatus": "FT",
+                    "scheduledKickoff": "2026-04-03T15:00:00Z"
+                  }]
+                }
+            """.trimIndent()
+
+            val failure = runCatching {
+                EventProcessingPipeline(db).processAcquiredPayload(
+                    "sportybet", "AUTHORIZED_API", payload, "https://api.example.com",
+                    VirtualCategory.SCHEDULED_VIRTUAL.id, sessionId = "cancelled-session-test"
+                )
+            }.exceptionOrNull()
+
+            assertTrue("Inactive session must be rejected", failure is InactiveObservationSessionException)
+            assertTrue(db.normalizedEventDao().getByCategory(VirtualCategory.SCHEDULED_VIRTUAL.id).isEmpty())
+            assertTrue(db.historicalObservationDao().getAllChronological().isEmpty())
+        } finally {
+            db.close()
+        }
+    }
+
     @Test
     fun `pipeline automatically archives verified events and separate chronological observations into historical vault`() = runBlocking {
         val db = newInMemoryDb()
         try {
+            db.observationSessionDao().upsert(
+                ObservationSessionEntity(
+                    sessionId = "session-vault-test",
+                    platformId = "sportybet",
+                    categoryId = VirtualCategory.SCHEDULED_VIRTUAL.id,
+                    observationMethod = "AUTHORIZED_API",
+                    startedAtMs = System.currentTimeMillis(),
+                    sessionStatus = "ACTIVE",
+                    lastActivity = "TEST"
+                )
+            )
             val pipeline = EventProcessingPipeline(db)
             val payload1 = """
                 {
@@ -56,12 +115,16 @@ class Phase4VaultTest {
                 }
             """.trimIndent()
 
-            pipeline.processAcquiredPayload("sportybet", "AUTHORIZED_API", payload1, "https://api.example.com", VirtualCategory.SCHEDULED_VIRTUAL.id)
+            pipeline.processAcquiredPayload("sportybet", "AUTHORIZED_API", payload1, "https://api.example.com", VirtualCategory.SCHEDULED_VIRTUAL.id, sessionId = "session-vault-test")
             val histEvents = db.historicalEventRecordDao().observeRecent(10).first()
             assertEquals(1, histEvents.size)
             assertEquals("Real Madrid", histEvents[0].homeTeamRaw)
             assertEquals(0, histEvents[0].homeScore)
             assertEquals(1, histEvents[0].observationCount)
+
+            // Simulate a stale denormalized counter: sequence allocation must use
+            // persisted observations, not this cached aggregate field.
+            db.historicalEventRecordDao().upsert(histEvents[0].copy(observationCount = 0))
 
             // Subsequent observation with score change (1-0) and FT status
             val payload2 = """
@@ -81,7 +144,7 @@ class Phase4VaultTest {
                   ]
                 }
             """.trimIndent()
-            pipeline.processAcquiredPayload("sportybet", "AUTHORIZED_API", payload2, "https://api.example.com", VirtualCategory.SCHEDULED_VIRTUAL.id)
+            pipeline.processAcquiredPayload("sportybet", "AUTHORIZED_API", payload2, "https://api.example.com/v2", VirtualCategory.SCHEDULED_VIRTUAL.id, sessionId = "session-vault-test")
 
             val updatedHist = db.historicalEventRecordDao().observeRecent(10).first().single()
             assertEquals(2, updatedHist.observationCount)
@@ -89,9 +152,53 @@ class Phase4VaultTest {
 
             val observations = db.historicalObservationDao().getForEvent(updatedHist.historicalEventId)
             assertEquals(2, observations.size)
+            assertTrue("Each observation must retain the acquisition session", observations.all { it.sessionId == "session-vault-test" })
             assertEquals(0, observations[0].homeScore)
             assertEquals(1, observations[1].homeScore)
+            assertEquals("https://api.example.com/v2", observations[1].sourceReference)
+            assertTrue("Latest observation must retain its own raw payload", observations[1].rawPayload.contains("\"homeScore\":1"))
+            assertTrue("Latest observation must retain its own payload hash", observations[1].payloadSha256 != observations[0].payloadSha256)
             assertTrue(observations[1].observedAtMs >= observations[0].observedAtMs)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun `integrity check detects duplicate observation sequence numbers`() = runBlocking {
+        val db = newInMemoryDb()
+        try {
+            val payload = """
+                {
+                  "events": [
+                    {
+                      "eventId": "integrity-sequence-evt",
+                      "categoryId": "scheduled_virtual",
+                      "homeTeam": "North City",
+                      "awayTeam": "South United",
+                      "homeScore": 1,
+                      "awayScore": 0,
+                      "eventStatus": "Live",
+                      "scheduledKickoff": "2026-04-03T15:00:00Z"
+                    }
+                  ]
+                }
+            """.trimIndent()
+            EventProcessingPipeline(db).processAcquiredPayload(
+                "sportybet", "AUTHORIZED_API", payload, "https://api.example.com",
+                VirtualCategory.SCHEDULED_VIRTUAL.id
+            )
+            val original = db.historicalObservationDao().getAllChronological().single()
+            db.historicalObservationDao().insert(
+                original.copy(
+                    observationId = "obs-intentional-duplicate-sequence",
+                    recordedAtMs = original.recordedAtMs + 1
+                )
+            )
+
+            val report = HistoricalVaultManager.runIntegrityCheck(db)
+            assertEquals("WARNING", report.status)
+            assertTrue("Duplicate sequence must be counted as a chronology anomaly", report.chronologicalAnomalyCount > 0)
         } finally {
             db.close()
         }

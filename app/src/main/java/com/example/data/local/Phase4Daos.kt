@@ -82,7 +82,7 @@ interface HistoricalObservationDao {
     @Query("SELECT historical_event_id, COUNT(*) AS obs_count FROM historical_observations GROUP BY historical_event_id")
     suspend fun getObservationCountsGrouped(): List<EventObservationStat>
 
-    @Query("SELECT * FROM historical_observations ORDER BY observed_at_ms ASC")
+    @Query("SELECT * FROM historical_observations ORDER BY historical_event_id ASC, observation_sequence ASC, recorded_at_ms ASC")
     suspend fun getAllChronological(): List<HistoricalObservationEntity>
 
     @Query("SELECT * FROM historical_observations ORDER BY observed_at_ms DESC LIMIT :limit")

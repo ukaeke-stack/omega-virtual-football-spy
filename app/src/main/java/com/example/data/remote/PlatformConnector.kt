@@ -42,16 +42,25 @@ internal const val MAX_HTTP_RESPONSE_BYTES = 2_000_000 // 2 MB cap
 
 internal fun readBoundedBodyString(body: okhttp3.ResponseBody?, maxBytes: Int = MAX_HTTP_RESPONSE_BYTES): String {
     if (body == null) return ""
+    require(maxBytes > 0) { "Response byte limit must be positive." }
+
+    // Read one byte beyond the accepted limit so oversized responses are rejected,
+    // not silently truncated and then accidentally treated as complete verified data.
     val source = body.byteStream()
     val buffer = ByteArray(8192)
-    val out = java.io.ByteArrayOutputStream()
+    val out = java.io.ByteArrayOutputStream(minOf(maxBytes, buffer.size))
     var total = 0
-    while (total < maxBytes) {
-        val toRead = minOf(buffer.size, maxBytes - total)
+    while (total <= maxBytes) {
+        val remainingWithProbe = maxBytes.toLong() + 1L - total
+        val toRead = minOf(buffer.size.toLong(), remainingWithProbe).toInt()
         val read = source.read(buffer, 0, toRead)
-        if (read <= 0) break
-        out.write(buffer, 0, read)
+        if (read == -1) break
+        if (read == 0) continue
         total += read
+        if (total > maxBytes) {
+            throw java.io.IOException("HTTP response body exceeds the configured $maxBytes-byte safety limit.")
+        }
+        out.write(buffer, 0, read)
     }
     return out.toString(Charsets.UTF_8.name())
 }

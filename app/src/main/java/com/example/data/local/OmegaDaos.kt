@@ -221,6 +221,54 @@ interface AcquisitionTaskHistoryDao {
     @Query("SELECT * FROM acquisition_task_history WHERE platform_id = :platformId ORDER BY scheduled_at_ms DESC LIMIT :limit")
     suspend fun getRecentForPlatform(platformId: String, limit: Int = 25): List<AcquisitionTaskHistoryEntity>
 
+    // Reuse an unfinished row for WorkManager retries; completed periodic runs
+    // get a new row even when WorkManager reuses the periodic request ID.
+    @Query("SELECT * FROM acquisition_task_history WHERE work_request_id = :workRequestId AND completed_at_ms IS NULL ORDER BY scheduled_at_ms DESC LIMIT 1")
+    suspend fun getPendingForWorkRequest(workRequestId: String): AcquisitionTaskHistoryEntity?
+
+    @Query("SELECT * FROM acquisition_task_history WHERE completed_at_ms IS NULL ORDER BY scheduled_at_ms ASC")
+    suspend fun getAllPending(): List<AcquisitionTaskHistoryEntity>
+
+    @Query("""
+        UPDATE acquisition_task_history
+        SET task_status = :status,
+            execution_summary = :summary,
+            error_message = :errorMessage,
+            attempt_count = MAX(attempt_count, :attemptCount)
+        WHERE task_id = :taskId
+          AND completed_at_ms IS NULL
+          AND (task_status != :status
+               OR execution_summary != :summary
+               OR COALESCE(error_message, '') != COALESCE(:errorMessage, '')
+               OR attempt_count < :attemptCount)
+    """)
+    suspend fun updatePendingTaskState(
+        taskId: String,
+        status: String,
+        summary: String,
+        errorMessage: String?,
+        attemptCount: Int
+    ): Int
+
+    @Query("""
+        UPDATE acquisition_task_history
+        SET task_status = :status,
+            execution_summary = :summary,
+            error_message = :errorMessage,
+            completed_at_ms = :completedAtMs
+        WHERE task_id = :taskId AND completed_at_ms IS NULL
+    """)
+    suspend fun completePendingTask(
+        taskId: String,
+        status: String,
+        summary: String,
+        errorMessage: String?,
+        completedAtMs: Long
+    ): Int
+
+    @Query("SELECT * FROM acquisition_task_history WHERE work_request_id = :workRequestId ORDER BY scheduled_at_ms DESC")
+    suspend fun getForWorkRequest(workRequestId: String): List<AcquisitionTaskHistoryEntity>
+
     @Upsert
     suspend fun upsert(task: AcquisitionTaskHistoryEntity)
 }

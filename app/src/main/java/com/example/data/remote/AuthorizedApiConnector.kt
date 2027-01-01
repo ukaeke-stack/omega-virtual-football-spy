@@ -8,6 +8,7 @@ import com.example.data.model.PlatformConnectionStatus
 import com.example.data.security.OmegaCredentialVault
 import com.example.data.security.SourceUrlValidator
 import java.io.IOException
+import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
@@ -26,6 +27,11 @@ class AuthorizedApiConnector(
         .build(),
     private val urlValidator: SourceUrlValidator = SourceUrlValidator()
 ) : PlatformConnector {
+
+    private val safeBaseClient = baseClient.newBuilder()
+        .proxy(Proxy.NO_PROXY)
+        .dns(urlValidator.safeDns(baseClient.dns))
+        .build()
 
     override val supportedMethods: List<IntegrationMethod> = listOf(
         IntegrationMethod.AUTHORIZED_API,
@@ -104,7 +110,7 @@ class AuthorizedApiConnector(
         }
 
         val timeoutSec = config.connectTimeoutSec.coerceIn(3, 30).toLong()
-        val client = baseClient.newBuilder()
+        val client = safeBaseClient.newBuilder()
             .connectTimeout(timeoutSec, TimeUnit.SECONDS)
             .readTimeout(timeoutSec, TimeUnit.SECONDS)
             .build()
@@ -415,7 +421,7 @@ class AuthorizedApiConnector(
 
     private fun probeWebsiteHead(url: String, timeoutSec: Int): Boolean {
         return try {
-            val c = baseClient.newBuilder()
+            val c = safeBaseClient.newBuilder()
                 .connectTimeout(timeoutSec.coerceIn(3, 15).toLong(), TimeUnit.SECONDS)
                 .readTimeout(timeoutSec.coerceIn(3, 15).toLong(), TimeUnit.SECONDS)
                 .build()

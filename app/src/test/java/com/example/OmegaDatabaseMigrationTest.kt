@@ -1,6 +1,7 @@
 package com.example
 
 import android.content.Context
+import android.os.Looper
 import android.database.sqlite.SQLiteConstraintException
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -38,15 +39,24 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class OmegaDatabaseMigrationTest {
+
+    @Before
+    fun resetDatabase() {
+        OmegaDatabase.resetForTests(ApplicationProvider.getApplicationContext())
+        // Drain Room multi-instance invalidation service callbacks after closing the prior test database.
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+    }
 
     @get:Rule
     val composeRule = createComposeRule()
@@ -308,12 +318,12 @@ class OmegaDatabaseMigrationTest {
         val cancelledIds = mutableListOf<String>()
 
         val fakeScheduler = object : AcquisitionScheduler {
-            override fun schedulePeriodicPlatformCheck(platformId: String, intervalMinutes: Int, sessionId: String?, verifyData: Boolean): String {
+            override suspend fun schedulePeriodicPlatformCheck(platformId: String, intervalMinutes: Int, sessionId: String?, verifyData: Boolean): String {
                 scheduledIds.add("P:$platformId")
                 return "work-periodic-$platformId"
             }
 
-            override fun enqueueImmediatePlatformCheck(platformId: String, sessionId: String?, verifyData: Boolean): String {
+            override suspend fun enqueueImmediatePlatformCheck(platformId: String, sessionId: String?, verifyData: Boolean): String {
                 scheduledIds.add("O:$platformId")
                 return "work-once-$platformId"
             }
@@ -326,7 +336,7 @@ class OmegaDatabaseMigrationTest {
         val coordinator = OmegaAcquisitionCoordinator(
             localDb = db,
             connectorTester = PlatformConnectorTester(urlValidator = SourceUrlValidator(allowLoopbackForTests = true)),
-            credentialVault = OmegaCredentialVault(context),
+            credentialVault = OmegaCredentialVault.forTests(context),
             scheduler = fakeScheduler,
             urlValidator = SourceUrlValidator(allowLoopbackForTests = true)
         )
@@ -396,6 +406,63 @@ class OmegaDatabaseMigrationTest {
             auditCallback = noopAudit
         )
         assertTrue(duplicateAttempt.isFailure)
+    }
+
+    @Test
+    fun `manual import rolls back job events platform status and diagnostics on late persistence failure`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = OmegaDatabase.getInstance(context)
+        val platform = db.platformDao().getById("betking") ?: error("Seed platform missing")
+        val beforeJobs = db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM import_jobs").use { c -> c.moveToFirst(); c.getInt(0) }
+        val beforeEvents = db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM normalized_events").use { c -> c.moveToFirst(); c.getInt(0) }
+        val beforeDiagnostics = db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM source_diagnostics").use { c -> c.moveToFirst(); c.getInt(0) }
+        val payload = """
+            event_id,category_id,home_team,away_team,home_score,away_score
+            rollback-${System.nanoTime()},scheduled_virtual,Ajax V,Porto V,2,1
+        """.trimIndent()
+        db.openHelper.writableDatabase.execSQL(
+            "CREATE TRIGGER IF NOT EXISTS fail_manual_import_diagnostic BEFORE INSERT ON source_diagnostics " +
+                "WHEN NEW.diagnostic_type LIKE 'MANUAL_IMPORT_%' BEGIN SELECT RAISE(ABORT, 'forced import diagnostic failure'); END"
+        )
+        try {
+            val coordinator = OmegaAcquisitionCoordinator(
+                localDb = db,
+                connectorTester = PlatformConnectorTester(urlValidator = SourceUrlValidator(allowLoopbackForTests = true)),
+                credentialVault = OmegaCredentialVault.forTests(context),
+                scheduler = object : AcquisitionScheduler {
+                    override suspend fun schedulePeriodicPlatformCheck(platformId: String, intervalMinutes: Int, sessionId: String?, verifyData: Boolean) = "noop"
+                    override suspend fun enqueueImmediatePlatformCheck(platformId: String, sessionId: String?, verifyData: Boolean) = "noop"
+                    override fun cancelPlatformWork(platformId: String) {}
+                },
+                urlValidator = SourceUrlValidator(allowLoopbackForTests = true)
+            )
+            var forcedFailure: Throwable? = null
+            try {
+                coordinator.commitManualImport(
+                    platformId = "betking",
+                    categoryId = VirtualCategory.SCHEDULED_VIRTUAL.id,
+                    format = "CSV",
+                    sourceLabel = "rollback_test.csv",
+                    rawContent = payload,
+                    actorUid = "uid-analyst",
+                    actorRole = UserRole.ANALYST,
+                    auditCallback = { _, _, _, _, _ -> }
+                )
+            } catch (error: Throwable) {
+                forcedFailure = error
+            }
+            assertTrue(
+                "A forced late write failure must escape the transaction",
+                forcedFailure is SQLiteConstraintException ||
+                    forcedFailure?.cause is SQLiteConstraintException
+            )
+            assertEquals(beforeJobs, db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM import_jobs").use { c -> c.moveToFirst(); c.getInt(0) })
+            assertEquals(beforeEvents, db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM normalized_events").use { c -> c.moveToFirst(); c.getInt(0) })
+            assertEquals(beforeDiagnostics, db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM source_diagnostics").use { c -> c.moveToFirst(); c.getInt(0) })
+            assertEquals(platform, db.platformDao().getById("betking"))
+        } finally {
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER IF EXISTS fail_manual_import_diagnostic")
+        }
     }
 
     @Test

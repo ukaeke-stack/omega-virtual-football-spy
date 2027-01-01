@@ -23,6 +23,7 @@ import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -255,6 +256,69 @@ fun AuthScreen(
                         color = OmegaTextMuted
                     )
                 }
+            }
+        }
+    }
+}
+
+ 
+@Composable
+fun EmailVerificationGate(
+    email: String?,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+    onSignOut: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(OmegaNavyBackground, OmegaSurface)))
+            .safeDrawingPadding()
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            OmegaLogo(size = 72.dp)
+            Spacer(modifier = Modifier.height(20.dp))
+            Icon(
+                imageVector = Icons.Outlined.VerifiedUser,
+                contentDescription = null,
+                tint = OmegaCyan,
+                modifier = Modifier.size(32.dp)
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                text = "Email verification required",
+                style = MaterialTheme.typography.headlineSmall,
+                color = MaterialTheme.colorScheme.onBackground,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = "OMEGA only opens the workstation for a verified account. Verify the email with your identity provider, then refresh this check.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = OmegaTextSecondary,
+                textAlign = TextAlign.Center
+            )
+            if (!email.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(email, style = MaterialTheme.typography.labelLarge, color = OmegaCyan)
+            }
+            Spacer(modifier = Modifier.height(22.dp))
+            Button(
+                onClick = onRefresh,
+                enabled = !isRefreshing,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                if (isRefreshing) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                else Text("I've verified — check again")
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            OutlinedButton(onClick = onSignOut, modifier = Modifier.fillMaxWidth()) {
+                Text("Sign out")
             }
         }
     }

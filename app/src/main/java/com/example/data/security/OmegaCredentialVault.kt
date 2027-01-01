@@ -3,12 +3,14 @@ package com.example.data.security
 import android.content.Context
 import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import com.example.data.model.AuthScheme
 import java.nio.charset.StandardCharsets
-import java.security.KeyStore
+import java.security.KeyFactory
 import java.security.SecureRandom
+import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -29,14 +31,26 @@ interface CredentialVault {
  * Credentials are stored strictly locally on device and are NEVER written to Room SQLite,
  * Cloud Firestore, or application logs.
  */
-class OmegaCredentialVault(
-    context: Context
+class OmegaCredentialVault private constructor(
+    context: Context,
+    private val allowInMemoryKeyForTests: Boolean
 ) : CredentialVault {
+
+    constructor(context: Context) : this(context, false)
 
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    override fun isHardwareKeystoreBacked(): Boolean = loadOrCreateKeystoreKey() != null
+    override fun isHardwareKeystoreBacked(): Boolean {
+        val key = loadOrCreateKeystoreKey() ?: return false
+        return try {
+            KeyFactory.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+                .getKeySpec(key, KeyInfo::class.java)
+                .isInsideSecureHardware
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     override fun storeSecret(alias: String, secret: String) {
         val cleanAlias = sanitizeAlias(alias)
@@ -52,12 +66,14 @@ class OmegaCredentialVault(
         val ciphertext = cipher.doFinal(trimmed.toByteArray(StandardCharsets.UTF_8))
         val encoded = Base64.encodeToString(iv, Base64.NO_WRAP) + ":" +
             Base64.encodeToString(ciphertext, Base64.NO_WRAP)
-        prefs.edit().putString(cleanAlias, encoded).commit()
+        check(prefs.edit().putString(cleanAlias, encoded).commit()) {
+            "Credential Vault persistence failed; the secret was not saved."
+        }
     }
 
     override fun hasSecret(alias: String): Boolean {
         val cleanAlias = sanitizeAlias(alias)
-        return !prefs.getString(cleanAlias, null).isNullOrBlank()
+        return readSecret(cleanAlias) != null
     }
 
     override fun buildAuthHeader(
@@ -79,14 +95,16 @@ class OmegaCredentialVault(
 
     override fun clearSecret(alias: String) {
         val cleanAlias = sanitizeAlias(alias)
-        prefs.edit().remove(cleanAlias).commit()
+        check(prefs.edit().remove(cleanAlias).commit()) {
+            "Credential Vault could not persist the secret removal."
+        }
     }
 
     override fun clearAllSecrets() {
-        prefs.edit().clear().commit()
+        check(prefs.edit().clear().commit()) {
+            "Credential Vault could not persist clearing stored secrets."
+        }
     }
-
-    fun isUsingFallbackKey(): Boolean = loadOrCreateKeystoreKey() == null
 
     internal fun readSecret(alias: String): String? {
         val cleanAlias = sanitizeAlias(alias)
@@ -106,7 +124,14 @@ class OmegaCredentialVault(
     }
 
     private fun loadOrCreateKey(): SecretKey {
-        return loadOrCreateKeystoreKey() ?: getOrCreateJvmFallbackKey()
+        return loadOrCreateKeystoreKey()
+            ?: if (allowInMemoryKeyForTests) {
+                getOrCreateTestFallbackKey()
+            } else {
+                throw IllegalStateException(
+                    "Android Keystore is unavailable. Credentials were not stored; no ephemeral fallback key is permitted."
+                )
+            }
     }
 
     private fun loadOrCreateKeystoreKey(): SecretKey? {
@@ -131,28 +156,34 @@ class OmegaCredentialVault(
         }
     }
 
-    private fun getOrCreateJvmFallbackKey(): SecretKey {
-        softwareFallbackKey?.let { return it }
-        synchronized(OmegaCredentialVault::class.java) {
-            softwareFallbackKey?.let { return it }
-            val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
-            val generated = SecretKeySpec(bytes, "AES")
-            softwareFallbackKey = generated
-            return generated
-        }
-    }
 
     private fun sanitizeAlias(raw: String): String =
         raw.replace(Regex("[^a-zA-Z0-9_\\-]"), "_").ifBlank { "default_alias" }
 
     companion object {
+        @Volatile
+        private var testFallbackKey: SecretKey? = null
+
+        /**
+         * Test-only constructor for Robolectric environments that do not provide Android Keystore.
+         * Production code can only call the public one-argument constructor and always fails closed.
+         */
+        internal fun forTests(context: Context): OmegaCredentialVault =
+            OmegaCredentialVault(context, true)
+
+        private fun getOrCreateTestFallbackKey(): SecretKey {
+            testFallbackKey?.let { return it }
+            synchronized(OmegaCredentialVault::class.java) {
+                testFallbackKey?.let { return it }
+                val bytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
+                return SecretKeySpec(bytes, "AES").also { testFallbackKey = it }
+            }
+        }
+
         private const val PREFS_NAME = "omega_credential_vault_prefs"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_ALIAS = "omega_vfs_aes_gcm_key_v1"
         private const val CIPHER_TRANSFORMATION = "AES/GCM/NoPadding"
-
-        @Volatile
-        private var softwareFallbackKey: SecretKey? = null
 
         fun redactForLogs(message: String?): String {
             if (message.isNullOrBlank()) return ""

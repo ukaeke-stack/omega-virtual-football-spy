@@ -7,6 +7,7 @@ import com.example.data.model.PlatformConnectionStatus
 import com.example.data.security.OmegaCredentialVault
 import com.example.data.security.SourceUrlValidator
 import java.io.IOException
+import java.net.Proxy
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
@@ -29,6 +30,11 @@ class PermittedWebObservationConnector(
         .build(),
     private val urlValidator: SourceUrlValidator = SourceUrlValidator()
 ) : PlatformConnector {
+
+    private val safeBaseClient = baseClient.newBuilder()
+        .proxy(Proxy.NO_PROXY)
+        .dns(urlValidator.safeDns(baseClient.dns))
+        .build()
 
     private val requestWindow = java.util.concurrent.ConcurrentHashMap<String, MutableList<Long>>()
 
@@ -97,7 +103,7 @@ class PermittedWebObservationConnector(
         }
 
         val timeoutSec = config.connectTimeoutSec.coerceIn(3, 30).toLong()
-        val client = baseClient.newBuilder()
+        val client = safeBaseClient.newBuilder()
             .connectTimeout(timeoutSec, TimeUnit.SECONDS)
             .readTimeout(timeoutSec, TimeUnit.SECONDS)
             .build()
@@ -250,16 +256,30 @@ class PermittedWebObservationConnector(
             val latency = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs)
             val code = resp.code
             if (code !in 200..299) {
+                val status = when {
+                    code == 401 -> PlatformConnectionStatus.AUTHENTICATION_REQUIRED
+                    code == 403 -> PlatformConnectionStatus.ACCESS_RESTRICTED
+                    code == 429 || code in 500..599 -> PlatformConnectionStatus.TEMPORARILY_UNAVAILABLE
+                    else -> PlatformConnectionStatus.ERROR
+                }
                 return AcquisitionCheckResult(
-                    resultingStatus = if (code == 403) PlatformConnectionStatus.ACCESS_RESTRICTED else PlatformConnectionStatus.ERROR,
-                    websiteReachable = code == 401 || code == 403,
+                    resultingStatus = status,
+                    websiteReachable = code in 200..599,
                     endpointReachable = false,
                     authSucceeded = false,
                     relevantDataRetrieved = false,
                     validationPassed = false,
                     httpCode = code,
                     latencyMs = latency,
-                    message = "$platformName GET observation returned HTTP $code.",
+                    message = when (status) {
+                        PlatformConnectionStatus.AUTHENTICATION_REQUIRED ->
+                            "$platformName GET observation requires authentication (HTTP 401); no login bypass was attempted."
+                        PlatformConnectionStatus.ACCESS_RESTRICTED ->
+                            "$platformName GET observation was access-restricted (HTTP 403); restriction respected."
+                        PlatformConnectionStatus.TEMPORARILY_UNAVAILABLE ->
+                            "$platformName GET observation is temporarily unavailable (HTTP $code)."
+                        else -> "$platformName GET observation returned HTTP $code."
+                    },
                     failureReason = "HTTP $code"
                 )
             }
@@ -332,7 +352,7 @@ class PermittedWebObservationConnector(
         }
 
         // Normalized structural fingerprint for source-change detection
-        val normalizedStructure = html.replace(Regex("\\s+"), " ").take(32_000)
+        val normalizedStructure = html.replace(Regex("""\s+"""), " ")
         val hash = sha256Hex(normalizedStructure)
         val changed = previousContentHash != null && previousContentHash != hash
 
@@ -343,14 +363,20 @@ class PermittedWebObservationConnector(
             val block = match.groupValues.getOrNull(1)?.trim().orEmpty()
             collectSportsEventsFromJsonLd(block, extractedObjects)
         }
-        val extractedMatches = extractedObjects.length()
+
+        // Explicitly marked public-page event cards are a second supported format.
+        // We do not infer virtual events from arbitrary team names or page text.
+        collectExplicitlyMarkedVirtualCards(html, extractedObjects)
+        val deduplicatedObjects = deduplicateEvents(extractedObjects)
+
+        val extractedMatches = deduplicatedObjects.length()
 
         return if (extractedMatches > 0) {
             AcquisitionCheckResult(
                 resultingStatus = PlatformConnectionStatus.DATA_VERIFIED,
                 websiteReachable = true,
-                endpointReachable = true,
-                authSucceeded = true,
+                endpointReachable = false,
+                authSucceeded = false,
                 relevantDataRetrieved = true,
                 validationPassed = true,
                 httpCode = httpCode,
@@ -359,7 +385,7 @@ class PermittedWebObservationConnector(
                 sourceChanged = changed,
                 extractedItemCount = extractedMatches,
                 message = "$platformName DATA VERIFIED: extracted $extractedMatches permitted structured SportsEvent record(s)${if (changed) " [Source changed]" else ""}.",
-                rawPayload = JSONObject().put("sportsEvents", extractedObjects).toString(),
+                rawPayload = JSONObject().put("sportsEvents", deduplicatedObjects).toString(),
                 sourceReference = sourceUrl
             )
         } else {
@@ -367,7 +393,7 @@ class PermittedWebObservationConnector(
                 resultingStatus = PlatformConnectionStatus.HTTP_REACHABLE,
                 websiteReachable = true,
                 endpointReachable = false,
-                authSucceeded = true,
+                authSucceeded = false,
                 relevantDataRetrieved = false,
                 validationPassed = false,
                 httpCode = httpCode,
@@ -382,35 +408,141 @@ class PermittedWebObservationConnector(
         }
     }
 
+    private fun deduplicateEvents(input: JSONArray): JSONArray {
+        val output = JSONArray()
+        val seen = HashSet<String>()
+        for (i in 0 until input.length()) {
+            val event = input.optJSONObject(i) ?: continue
+            val sourceId = listOf("identifier", "@id", "eventId", "id")
+                .firstNotNullOfOrNull { key ->
+                    event.optString(key).trim().takeIf { it.isNotBlank() && it != "null" }
+                }
+            val home = extractTeamName(event.opt("homeTeam"))
+            val away = extractTeamName(event.opt("awayTeam"))
+            val kickoff = event.optString("startDate").trim()
+            val competition = event.optString("superEvent").trim()
+            // Without a source ID, only deduplicate when a kickoff is present.
+            // Same teams can play repeatedly in virtual formats; team names alone
+            // are not a safe event identity.
+            val identity = sourceId ?: if (home.isNotBlank() && away.isNotBlank() && kickoff.isNotBlank()) {
+                listOf(home, away, kickoff, competition).joinToString("|").lowercase()
+            } else {
+                null
+            }
+            if (identity == null || seen.add(identity)) output.put(event)
+        }
+        return output
+    }
+
+    private fun extractTeamName(value: Any?): String = when (value) {
+        is JSONObject -> value.optString("name").trim()
+        is String -> value.trim()
+        else -> ""
+    }
+
     private fun collectSportsEventsFromJsonLd(rawJson: String, target: JSONArray) {
         if (rawJson.isBlank()) return
         try {
             when {
                 rawJson.startsWith("[") -> collectEventsInArray(JSONArray(rawJson), target)
-                rawJson.startsWith("{") -> {
-                    val obj = JSONObject(rawJson)
-                    val graph = obj.optJSONArray("@graph")
-                    if (graph != null) collectEventsInArray(graph, target)
-                    else if (isValidSportsEvent(obj)) target.put(obj)
-                }
+                rawJson.startsWith("{") -> collectSportsEventObject(JSONObject(rawJson), target)
             }
         } catch (_: Exception) {
-            // Ignore malformed JSON-LD block
+            // Ignore malformed JSON-LD block; never promote malformed content to verified data.
+        }
+    }
+
+    private fun collectSportsEventObject(obj: JSONObject, target: JSONArray) {
+        val graph = obj.optJSONArray("@graph")
+        if (graph != null) {
+            collectEventsInArray(graph, target)
+        } else if (isValidSportsEvent(obj)) {
+            target.put(obj)
         }
     }
 
     private fun collectEventsInArray(array: JSONArray, target: JSONArray) {
         for (i in 0 until array.length()) {
-            val obj = array.optJSONObject(i) ?: continue
-            if (isValidSportsEvent(obj)) target.put(obj)
+            when (val item = array.opt(i)) {
+                is JSONObject -> collectSportsEventObject(item, target)
+                is JSONArray -> collectEventsInArray(item, target)
+            }
         }
     }
 
+    private fun collectExplicitlyMarkedVirtualCards(html: String, target: JSONArray) {
+        val openingTag = Regex("""<([a-z][a-z0-9:-]*)\b[^>]*data-omega-virtual-event\s*=\s*["'](?:true|1)["'][^>]*>""", RegexOption.IGNORE_CASE)
+        val attribute = Regex("""([a-zA-Z_:][a-zA-Z0-9:._-]*)\s*=\s*["']([^"']*)["']""")
+        openingTag.findAll(html).forEach { match ->
+            val attrs = attribute.findAll(match.value).associate {
+                it.groupValues[1].lowercase() to decodeHtmlAttribute(it.groupValues[2])
+            }
+            val home = attrs["data-home-team"]?.trim().orEmpty()
+            val away = attrs["data-away-team"]?.trim().orEmpty()
+            if (home.isBlank() || away.isBlank()) return@forEach
+            val event = JSONObject()
+                .put("@type", "SportsEvent")
+                .put("eventType", "virtual football")
+                .put("name", "Virtual Football: $home vs $away")
+                .put("homeTeam", home)
+                .put("awayTeam", away)
+            attrs["data-event-id"]?.takeIf { it.isNotBlank() }?.let { event.put("identifier", it) }
+            attrs["data-start-time"]?.takeIf { it.isNotBlank() }?.let { event.put("startDate", it) }
+            attrs["data-home-score"]?.toIntOrNull()?.let { event.put("homeScore", it) }
+            attrs["data-away-score"]?.toIntOrNull()?.let { event.put("awayScore", it) }
+            target.put(event)
+        }
+    }
+
+    private fun decodeHtmlAttribute(value: String): String = value
+        .replace("&amp;", "&", ignoreCase = true)
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+
     private fun isValidSportsEvent(obj: JSONObject): Boolean {
-        val type = obj.optString("@type")
-        if (!type.equals("SportsEvent", ignoreCase = true)) return false
-        val hasTeams = obj.has("homeTeam") && obj.has("awayTeam")
-        val hasName = obj.optString("name").contains(" vs ", ignoreCase = true)
-        return hasTeams || hasName
+        val typeValue = obj.opt("@type")
+        val typeMatches = when (typeValue) {
+            is JSONArray -> (0 until typeValue.length()).any { typeValue.optString(it).equals("SportsEvent", true) }
+            else -> typeValue?.toString()?.equals("SportsEvent", true) == true
+        }
+        if (!typeMatches) return false
+
+        // Generic SportsEvent JSON-LD also describes ordinary real-world fixtures.
+        // Only accept explicit virtual/eFootball evidence; otherwise report HTTP_REACHABLE.
+        val virtualEvidence = listOf(
+            "name", "description", "sport", "category", "eventType",
+            "keywords", "additionalType"
+        ).joinToString(" ") { obj.optString(it) }.lowercase()
+        val isExplicitlyVirtual = Regex(
+            """\bvirtual\s+(football|soccer)\b|\be-?football\b|\bsimulated\s+(football|soccer)\b"""
+        ).containsMatchIn(virtualEvidence)
+        if (!isExplicitlyVirtual) return false
+
+        val homeFromObject = extractTeamName(obj.opt("homeTeam"))
+        val awayFromObject = extractTeamName(obj.opt("awayTeam"))
+        val nameWithoutVirtualPrefix = obj.optString("name").replace(
+            Regex("""^\s*(?:virtual\s+(?:football|soccer)|e-?football|simulated\s+(?:football|soccer))\s*[:\-–]\s*""", RegexOption.IGNORE_CASE),
+            ""
+        )
+        val nameMatch = Regex("""^\s*(.+?)\s+(?:vs?\.?|v)\s+(.+?)\s*$""", RegexOption.IGNORE_CASE)
+            .find(nameWithoutVirtualPrefix)
+        val home = homeFromObject.ifBlank { nameMatch?.groupValues?.getOrNull(1).orEmpty().trim() }
+        val away = awayFromObject.ifBlank { nameMatch?.groupValues?.getOrNull(2).orEmpty().trim() }
+        val normalizedHome = home.lowercase().replace(Regex("""[^a-z0-9]"""), "")
+        val normalizedAway = away.lowercase().replace(Regex("""[^a-z0-9]"""), "")
+        // Presence of empty JSON-LD properties is not proof of a real event.
+        // Both distinct teams must be identifiable before the page is DATA_VERIFIED.
+        if (home.isBlank() || away.isBlank() ||
+            normalizedHome.isBlank() || normalizedAway.isBlank() ||
+            normalizedHome == normalizedAway
+        ) return false
+
+        // Normalize the derived team names into explicit fields for Phase 3 extraction;
+        // otherwise the "Virtual Football:" prefix could be mistaken for a team name.
+        if (homeFromObject.isBlank()) obj.put("homeTeam", home)
+        if (awayFromObject.isBlank()) obj.put("awayTeam", away)
+        return true
     }
 }

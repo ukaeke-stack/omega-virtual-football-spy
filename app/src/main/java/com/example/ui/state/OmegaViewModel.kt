@@ -187,6 +187,15 @@ class OmegaViewModel(
     val currentUserId: String
 ) : ViewModel() {
 
+    init {
+        // Run once for this authenticated workstation instance. WorkManager is
+        // the source of truth for durable work; the repository preserves rows
+        // when a WorkInfo lookup is unavailable or has been pruned.
+        viewModelScope.launch {
+            repository.reconcilePendingAcquisitionTasks()
+        }
+    }
+
     private val _selectedDestination = MutableStateFlow(NavDestination.OVERVIEW)
     val selectedDestination: StateFlow<NavDestination> = _selectedDestination.asStateFlow()
 

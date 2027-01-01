@@ -1,5 +1,6 @@
 package com.example.data.repository
 
+import androidx.room.withTransaction
 import com.example.data.local.AcquisitionTaskHistoryEntity
 import com.example.data.local.ConnectionTestHistoryEntity
 import com.example.data.local.ImportJobEntity
@@ -68,6 +69,16 @@ class OmegaAcquisitionCoordinator(
             apiEndpointUrl = platform.endpointUrl
         )
 
+        // Bind this acquisition to the session that existed when the check began.
+        // Looking up the session after the network request could incorrectly attach
+        // an older response to a session started while the request was in flight.
+        val activeSession = localDb.observationSessionDao().getOpenSessionForPlatform(platformId)
+        if (verifyData && activeSession?.sessionStatus == ObservationSessionStatus.PAUSED.name) {
+            return Result.failure(
+                IllegalStateException("Observation is paused for ${platform.name}; resume the session before retrieving event data.")
+            )
+        }
+
         val attemptMs = System.currentTimeMillis()
         localDb.platformDao().upsert(
             platform.copy(
@@ -92,145 +103,186 @@ class OmegaAcquisitionCoordinator(
 
         val now = System.currentTimeMillis()
         val method = IntegrationMethod.fromRaw(config.integrationMethod.ifBlank { platform.integrationType })
-        val isDataVerified = outcome.resultingStatus == PlatformConnectionStatus.DATA_VERIFIED
-        val isReachable = outcome.websiteReachable || outcome.endpointReachable
 
-        localDb.connectionTestHistoryDao().insert(
-            ConnectionTestHistoryEntity(
-                testId = "test-${UUID.randomUUID().toString().take(10)}",
-                platformId = platformId,
-                testedMethod = method.id,
-                resultingStatus = outcome.resultingStatus.name,
-                websiteReachable = outcome.websiteReachable,
-                endpointReachable = outcome.endpointReachable,
-                authSucceeded = outcome.authSucceeded,
-                relevantDataRetrieved = outcome.relevantDataRetrieved,
-                validationPassed = outcome.validationPassed,
-                httpCode = outcome.httpCode,
-                latencyMs = outcome.latencyMs,
-                contentHash = outcome.contentHash,
-                extractedSampleCount = outcome.extractedItemCount,
-                summaryMessage = outcome.message,
-                failureReason = outcome.failureReason,
-                testedAtMs = now
-            )
-        )
-
-        val recentTests = localDb.connectionTestHistoryDao().getRecentForPlatform(platformId, 10)
-        val reliability = if (recentTests.isEmpty()) 0 else {
-            val sum = recentTests.sumOf { t ->
-                when (PlatformConnectionStatus.fromRaw(t.resultingStatus)) {
-                    PlatformConnectionStatus.DATA_VERIFIED -> 100
-                    PlatformConnectionStatus.HTTP_REACHABLE -> 45
-                    PlatformConnectionStatus.TEMPORARILY_UNAVAILABLE -> 25
-                    else -> 0
+        // The synchronous/manual path uses one local transaction for Phase 3,
+        // connection history, platform status, diagnostics and activity records.
+        // Remote audit callbacks run only after the local transaction commits.
+        var persistedOutcome = outcome
+        var pipelineSummary = ""
+        var finalPlatform = platform
+        try {
+            localDb.withTransaction {
+            if (verifyData && outcome.resultingStatus == PlatformConnectionStatus.DATA_VERIFIED) {
+                if (outcome.rawPayload.isNullOrBlank()) {
+                    persistedOutcome = outcome.copy(
+                        resultingStatus = PlatformConnectionStatus.HTTP_REACHABLE,
+                        relevantDataRetrieved = false,
+                        validationPassed = false,
+                        message = "${outcome.message} Extracted payload was empty; data was not accepted.",
+                        failureReason = "Verified extraction returned an empty payload."
+                    )
+                } else {
+                    val proc = eventPipeline.processAcquiredPayload(
+                        platformId = platformId,
+                        acquisitionMethod = method.id,
+                        rawPayload = outcome.rawPayload,
+                        sourceReference = outcome.sourceReference ?: config.apiEndpointUrl.ifBlank { config.websiteUrl },
+                        defaultCategoryId = activeSession?.categoryId ?: VirtualCategory.SCHEDULED_VIRTUAL.id,
+                        observedAtMs = now,
+                        sessionId = activeSession?.sessionId
+                    )
+                    pipelineSummary = " | Phase 3 normalized ${proc.recordsNormalized}/${proc.recordsReceived} (${proc.recordsVerified} verified, ${proc.recordsPartiallyVerified} partial, ${proc.recordsDuplicated} dup, ${proc.recordsRejected} rejected)"
+                    val acceptedEventCount = proc.recordsVerified +
+                        proc.recordsPartiallyVerified + proc.recordsDuplicated
+                    if (acceptedEventCount == 0) {
+                        persistedOutcome = outcome.copy(
+                            resultingStatus = PlatformConnectionStatus.HTTP_REACHABLE,
+                            relevantDataRetrieved = false,
+                            validationPassed = false,
+                            message = "${outcome.message} No event passed Phase 3 verification; source data remains unverified.",
+                            failureReason = proc.errorSummary ?: "No events passed Phase 3 verification."
+                        )
+                    }
                 }
             }
-            (sum / recentTests.size).coerceIn(0, 100)
-        }
+            val isDataVerified = persistedOutcome.resultingStatus == PlatformConnectionStatus.DATA_VERIFIED
+            val isReachable = persistedOutcome.websiteReachable || persistedOutcome.endpointReachable
 
-        val updatedErrorHistory = if (!isDataVerified) {
-            val entry = "[${formatTime(now)}] ${outcome.resultingStatus.label}: ${outcome.message}"
-            if (platform.errorHistory.isBlank()) entry else "$entry\n${platform.errorHistory}".take(2000)
-        } else {
-            platform.errorHistory
-        }
-
-        val updatedAvailability = when {
-            isDataVerified -> "VERIFIED_DATA_FEED"
-            outcome.resultingStatus == PlatformConnectionStatus.HTTP_REACHABLE -> "HTTP_REACHABLE_DATA_UNVERIFIED"
-            outcome.resultingStatus == PlatformConnectionStatus.AUTHENTICATION_REQUIRED -> "AUTH_REQUIRED"
-            outcome.resultingStatus == PlatformConnectionStatus.ACCESS_RESTRICTED -> "ACCESS_RESTRICTED"
-            method == IntegrationMethod.MANUAL_IMPORT && platform.lastSuccessfulObservationMs == null -> "MANUAL_IMPORT_READY"
-            else -> "UNAVAILABLE_OR_ERROR"
-        }
-
-        val updated = platform.copy(
-            connectionStatus = outcome.resultingStatus.name,
-            lastReachabilityCheckMs = if (isReachable) now else platform.lastReachabilityCheckMs,
-            lastAttemptedObservationMs = now,
-            lastSuccessfulObservationMs = if (isDataVerified) now else platform.lastSuccessfulObservationMs,
-            latestError = if (isDataVerified) null else outcome.failureReason ?: outcome.message.take(240),
-            errorHistory = updatedErrorHistory,
-            dataAvailability = updatedAvailability,
-            dataQualityScore = if (outcome.validationPassed) 100 else if (isReachable) 35 else 0,
-            reliabilityScore = reliability,
-            updatedAtMs = now
-        )
-        localDb.platformDao().upsert(updated)
-
-        val pipelineSummary = if (verifyData && isDataVerified && !outcome.rawPayload.isNullOrBlank()) {
-            val openSession = localDb.observationSessionDao().getOpenSessionForPlatform(platformId)
-            val proc = eventPipeline.processAcquiredPayload(
-                platformId = platformId,
-                acquisitionMethod = method.id,
-                rawPayload = outcome.rawPayload,
-                sourceReference = outcome.sourceReference ?: config.apiEndpointUrl.ifBlank { config.websiteUrl },
-                defaultCategoryId = openSession?.categoryId ?: VirtualCategory.SCHEDULED_VIRTUAL.id,
-                observedAtMs = now
+            localDb.connectionTestHistoryDao().insert(
+                ConnectionTestHistoryEntity(
+                    testId = "test-${UUID.randomUUID().toString().take(10)}",
+                    platformId = platformId,
+                    testedMethod = method.id,
+                    resultingStatus = persistedOutcome.resultingStatus.name,
+                    websiteReachable = persistedOutcome.websiteReachable,
+                    endpointReachable = persistedOutcome.endpointReachable,
+                    authSucceeded = persistedOutcome.authSucceeded,
+                    relevantDataRetrieved = persistedOutcome.relevantDataRetrieved,
+                    validationPassed = persistedOutcome.validationPassed,
+                    httpCode = persistedOutcome.httpCode,
+                    latencyMs = persistedOutcome.latencyMs,
+                    contentHash = persistedOutcome.contentHash,
+                    extractedSampleCount = persistedOutcome.extractedItemCount,
+                    summaryMessage = persistedOutcome.message,
+                    failureReason = persistedOutcome.failureReason,
+                    testedAtMs = now
+                )
             )
-            " | Phase 3 normalized ${proc.recordsNormalized}/${proc.recordsReceived} (${proc.recordsVerified} verified, ${proc.recordsPartiallyVerified} partial, ${proc.recordsDuplicated} dup, ${proc.recordsRejected} rejected)"
-        } else {
-            ""
-        }
-        val finalPlatform = localDb.platformDao().getById(platformId) ?: updated
 
-        localDb.sourceDiagnosticDao().insert(
-            SourceDiagnosticEntity(
-                diagnosticId = "diag-${UUID.randomUUID().toString().take(10)}",
-                platformId = platformId,
-                diagnosticType = if (verifyData) "DATA_INTEGRATION_TEST" else "REACHABILITY_PROBE",
-                severity = when {
-                    isDataVerified -> ActivitySeverity.SUCCESS.name
-                    isReachable -> ActivitySeverity.INFO.name
-                    else -> ActivitySeverity.WARNING.name
-                },
-                httpCode = outcome.httpCode,
-                latencyMs = outcome.latencyMs,
-                payloadFingerprint = outcome.contentHash,
-                message = outcome.message + pipelineSummary,
-                createdAtMs = now
+            val recentTests = localDb.connectionTestHistoryDao().getRecentForPlatform(platformId, 10)
+            val reliability = if (recentTests.isEmpty()) 0 else {
+                val sum = recentTests.sumOf { t ->
+                    when (PlatformConnectionStatus.fromRaw(t.resultingStatus)) {
+                        PlatformConnectionStatus.DATA_VERIFIED -> 100
+                        PlatformConnectionStatus.HTTP_REACHABLE -> 45
+                        PlatformConnectionStatus.TEMPORARILY_UNAVAILABLE -> 25
+                        else -> 0
+                    }
+                }
+                (sum / recentTests.size).coerceIn(0, 100)
+            }
+
+            val updatedErrorHistory = if (!isDataVerified) {
+                val entry = "[${formatTime(now)}] ${persistedOutcome.resultingStatus.label}: ${persistedOutcome.message}"
+                if (platform.errorHistory.isBlank()) entry else "$entry\n${platform.errorHistory}".take(2000)
+            } else {
+                platform.errorHistory
+            }
+
+            val updatedAvailability = when {
+                isDataVerified -> "VERIFIED_DATA_FEED"
+                persistedOutcome.resultingStatus == PlatformConnectionStatus.HTTP_REACHABLE -> "HTTP_REACHABLE_DATA_UNVERIFIED"
+                persistedOutcome.resultingStatus == PlatformConnectionStatus.AUTHENTICATION_REQUIRED -> "AUTH_REQUIRED"
+                persistedOutcome.resultingStatus == PlatformConnectionStatus.ACCESS_RESTRICTED -> "ACCESS_RESTRICTED"
+                method == IntegrationMethod.MANUAL_IMPORT && platform.lastSuccessfulObservationMs == null -> "MANUAL_IMPORT_READY"
+                else -> "UNAVAILABLE_OR_ERROR"
+            }
+
+            val updated = platform.copy(
+                connectionStatus = persistedOutcome.resultingStatus.name,
+                lastReachabilityCheckMs = if (isReachable) now else platform.lastReachabilityCheckMs,
+                lastAttemptedObservationMs = now,
+                lastSuccessfulObservationMs = if (isDataVerified) now else platform.lastSuccessfulObservationMs,
+                latestError = if (isDataVerified) null else persistedOutcome.failureReason ?: persistedOutcome.message.take(240),
+                errorHistory = updatedErrorHistory,
+                dataAvailability = updatedAvailability,
+                dataQualityScore = if (persistedOutcome.validationPassed) 100 else if (isReachable) 35 else 0,
+                reliabilityScore = reliability,
+                updatedAtMs = now
             )
-        )
+            localDb.platformDao().upsert(updated)
 
-        localDb.systemActivityDao().insert(
-            SystemActivityEntity(
-                activityId = "act-${UUID.randomUUID().toString().take(8)}",
-                activityType = if (verifyData) "DATA_INTEGRATION_TESTED" else "REACHABILITY_TESTED",
-                platformId = finalPlatform.platformId,
-                summary = "${finalPlatform.name}: ${outcome.message}$pipelineSummary",
-                severity = when {
-                    isDataVerified -> ActivitySeverity.SUCCESS.name
-                    isReachable -> ActivitySeverity.INFO.name
-                    else -> ActivitySeverity.WARNING.name
-                },
-                createdAtMs = now
-            )
-        )
+            finalPlatform = localDb.platformDao().getById(platformId) ?: updated
 
-        if (!isDataVerified) {
-            localDb.systemNotificationDao().insert(
-                SystemNotificationEntity(
-                    notificationId = "notif-${UUID.randomUUID().toString().take(8)}",
-                    title = if (isReachable) "${finalPlatform.name} HTTP Reachable (Data Unverified)" else "${finalPlatform.name} Connection Alert",
-                    message = outcome.message,
+            localDb.sourceDiagnosticDao().insert(
+                SourceDiagnosticEntity(
+                    diagnosticId = "diag-${UUID.randomUUID().toString().take(10)}",
+                    platformId = platformId,
+                    diagnosticType = if (verifyData) "DATA_INTEGRATION_TEST" else "REACHABILITY_PROBE",
                     severity = when {
-                        outcome.resultingStatus == PlatformConnectionStatus.ERROR -> "ERROR"
-                        isReachable -> "INFO"
-                        else -> "WARNING"
+                        isDataVerified -> ActivitySeverity.SUCCESS.name
+                        isReachable -> ActivitySeverity.INFO.name
+                        else -> ActivitySeverity.WARNING.name
                     },
-                    category = "CONNECTION",
+                    httpCode = persistedOutcome.httpCode,
+                    latencyMs = persistedOutcome.latencyMs,
+                    payloadFingerprint = persistedOutcome.contentHash,
+                    message = persistedOutcome.message + pipelineSummary,
                     createdAtMs = now
                 )
             )
+
+            localDb.systemActivityDao().insert(
+                SystemActivityEntity(
+                    activityId = "act-${UUID.randomUUID().toString().take(8)}",
+                    activityType = if (verifyData) "DATA_INTEGRATION_TESTED" else "REACHABILITY_TESTED",
+                    platformId = finalPlatform.platformId,
+                    summary = "${finalPlatform.name}: ${persistedOutcome.message}$pipelineSummary",
+                    severity = when {
+                        isDataVerified -> ActivitySeverity.SUCCESS.name
+                        isReachable -> ActivitySeverity.INFO.name
+                        else -> ActivitySeverity.WARNING.name
+                    },
+                    createdAtMs = now
+                )
+            )
+
+            if (!isDataVerified) {
+                localDb.systemNotificationDao().insert(
+                    SystemNotificationEntity(
+                        notificationId = "notif-${UUID.randomUUID().toString().take(8)}",
+                        title = if (isReachable) "${finalPlatform.name} HTTP Reachable (Data Unverified)" else "${finalPlatform.name} Connection Alert",
+                        message = persistedOutcome.message,
+                        severity = when {
+                            persistedOutcome.resultingStatus == PlatformConnectionStatus.ERROR -> "ERROR"
+                            isReachable -> "INFO"
+                            else -> "WARNING"
+                        },
+                        category = "CONNECTION",
+                        createdAtMs = now
+                    )
+                )
+            }
+            }
+        } catch (inactive: com.example.data.phase3.InactiveObservationSessionException) {
+            // The pipeline transaction rolled back. Restore the pre-request
+            // platform status and do not publish a successful connection result.
+            val discardedAt = System.currentTimeMillis()
+            localDb.platformDao().upsert(
+                platform.copy(
+                    lastAttemptedObservationMs = discardedAt,
+                    updatedAtMs = discardedAt
+                )
+            )
+            return Result.failure(inactive)
         }
 
         auditCallback(
             if (verifyData) "DATA_INTEGRATION_TESTED" else "REACHABILITY_TESTED",
             "PLATFORM",
             finalPlatform.platformId,
-            outcome.resultingStatus.name,
-            outcome.message + pipelineSummary
+            persistedOutcome.resultingStatus.name,
+            persistedOutcome.message + pipelineSummary
         )
 
         return Result.success(finalPlatform)
@@ -428,11 +480,6 @@ class OmegaAcquisitionCoordinator(
         val category = VirtualCategory.fromId(categoryId)
             ?: return Result.failure(IllegalArgumentException("Invalid virtual category '$categoryId'."))
 
-        val existingOpen = localDb.observationSessionDao().getOpenSessionForPlatform(platformId)
-        if (existingOpen != null) {
-            return Result.failure(IllegalStateException("${platform.name} already has an open observation session (${existingOpen.sessionStatus})."))
-        }
-
         val config = localDb.sourceConfigDao().getByPlatformId(platformId)
         val method = IntegrationMethod.fromRaw(config?.integrationMethod ?: platform.integrationType)
         val now = System.currentTimeMillis()
@@ -451,7 +498,21 @@ class OmegaAcquisitionCoordinator(
             lastActivity = startLog,
             executionHistory = startLog
         )
-        localDb.observationSessionDao().upsert(session)
+        try {
+            // Serialize the open-session check and insert. Two concurrent start
+            // requests must not create overlapping sessions for one platform.
+            localDb.withTransaction {
+                val existingOpen = localDb.observationSessionDao().getOpenSessionForPlatform(platformId)
+                if (existingOpen != null) {
+                    throw IllegalStateException(
+                        "${platform.name} already has an open observation session (${existingOpen.sessionStatus})."
+                    )
+                }
+                localDb.observationSessionDao().upsert(session)
+            }
+        } catch (conflict: IllegalStateException) {
+            return Result.failure(conflict)
+        }
 
         val workId = if (schedulePeriodic) {
             val interval = config?.checkIntervalMinutes?.coerceIn(15, 1440) ?: 30
@@ -496,25 +557,31 @@ class OmegaAcquisitionCoordinator(
         if (!actorRole.canOperateObservations()) {
             return Result.failure(SecurityException("Permission denied: Analyst or Administrator role required."))
         }
-        val session = localDb.observationSessionDao().getById(sessionId)
-            ?: return Result.failure(IllegalArgumentException("Observation session not found."))
-        if (session.sessionStatus != ObservationSessionStatus.ACTIVE.name) {
-            return Result.failure(IllegalStateException("Only ACTIVE sessions can be paused."))
+        val updated = try {
+            localDb.withTransaction {
+                val session = localDb.observationSessionDao().getById(sessionId)
+                    ?: throw IllegalArgumentException("Observation session not found.")
+                if (session.sessionStatus != ObservationSessionStatus.ACTIVE.name) {
+                    throw IllegalStateException("Only ACTIVE sessions can be paused.")
+                }
+                val now = System.currentTimeMillis()
+                val segmentStart = session.pausedAtMs ?: session.startedAtMs
+                val delta = (now - segmentStart).coerceAtLeast(0L)
+                val line = "[${formatTime(now)}] Session paused (elapsed ${delta / 1000}s in segment)."
+                session.copy(
+                    sessionStatus = ObservationSessionStatus.PAUSED.name,
+                    pausedAtMs = now,
+                    accumulatedActiveMs = session.accumulatedActiveMs + delta,
+                    lastActivity = line,
+                    executionHistory = "$line\n${session.executionHistory}".take(2500)
+                ).also { localDb.observationSessionDao().upsert(it) }
+            }
+        } catch (failure: IllegalArgumentException) {
+            return Result.failure(failure)
+        } catch (failure: IllegalStateException) {
+            return Result.failure(failure)
         }
-
-        val now = System.currentTimeMillis()
-        val segmentStart = session.pausedAtMs ?: session.startedAtMs
-        val delta = (now - segmentStart).coerceAtLeast(0L)
-        val line = "[${formatTime(now)}] Session paused (elapsed ${delta / 1000}s in segment)."
-        val updated = session.copy(
-            sessionStatus = ObservationSessionStatus.PAUSED.name,
-            pausedAtMs = now,
-            accumulatedActiveMs = session.accumulatedActiveMs + delta,
-            lastActivity = line,
-            executionHistory = "$line\n${session.executionHistory}".take(2500)
-        )
-        localDb.observationSessionDao().upsert(updated)
-        auditCallback("OBSERVATION_SESSION_PAUSED", "SESSION", sessionId, "PAUSED", line)
+        auditCallback("OBSERVATION_SESSION_PAUSED", "SESSION", sessionId, "PAUSED", updated.lastActivity)
         return Result.success(updated)
     }
 
@@ -526,23 +593,33 @@ class OmegaAcquisitionCoordinator(
         if (!actorRole.canOperateObservations()) {
             return Result.failure(SecurityException("Permission denied: Analyst or Administrator role required."))
         }
-        val session = localDb.observationSessionDao().getById(sessionId)
-            ?: return Result.failure(IllegalArgumentException("Observation session not found."))
-        if (session.sessionStatus != ObservationSessionStatus.PAUSED.name) {
-            return Result.failure(IllegalStateException("Only PAUSED sessions can be resumed."))
+        val updated = try {
+            localDb.withTransaction {
+                val session = localDb.observationSessionDao().getById(sessionId)
+                    ?: throw IllegalArgumentException("Observation session not found.")
+                if (session.sessionStatus != ObservationSessionStatus.PAUSED.name) {
+                    throw IllegalStateException("Only PAUSED sessions can be resumed.")
+                }
+                val now = System.currentTimeMillis()
+                val line = "[${formatTime(now)}] Session resumed by operator."
+                session.copy(
+                    sessionStatus = ObservationSessionStatus.ACTIVE.name,
+                    pausedAtMs = now,
+                    lastActivity = line,
+                    executionHistory = "$line\n${session.executionHistory}".take(2500)
+                ).also { localDb.observationSessionDao().upsert(it) }
+            }
+        } catch (failure: IllegalArgumentException) {
+            return Result.failure(failure)
+        } catch (failure: IllegalStateException) {
+            return Result.failure(failure)
         }
-
-        val now = System.currentTimeMillis()
-        val line = "[${formatTime(now)}] Session resumed by operator."
-        val updated = session.copy(
-            sessionStatus = ObservationSessionStatus.ACTIVE.name,
-            pausedAtMs = now,
-            lastActivity = line,
-            executionHistory = "$line\n${session.executionHistory}".take(2500)
-        )
-        localDb.observationSessionDao().upsert(updated)
-        scheduler.enqueueImmediatePlatformCheck(session.platformId, sessionId, verifyData = true)
-        auditCallback("OBSERVATION_SESSION_RESUMED", "SESSION", sessionId, "ACTIVE", line)
+        // Periodic work, if this session was started periodically, remains
+        // registered while PAUSED and will resume naturally. Only request an
+        // immediate check here; do not accidentally convert one-shot sessions
+        // into periodic monitoring based on the platform's unrelated setting.
+        scheduler.enqueueImmediatePlatformCheck(updated.platformId, sessionId, verifyData = true)
+        auditCallback("OBSERVATION_SESSION_RESUMED", "SESSION", sessionId, "ACTIVE", updated.lastActivity)
         return Result.success(updated)
     }
 
@@ -554,44 +631,53 @@ class OmegaAcquisitionCoordinator(
         if (!actorRole.canOperateObservations()) {
             return Result.failure(SecurityException("Permission denied: Analyst or Administrator role required."))
         }
-        val session = localDb.observationSessionDao().getById(sessionId)
-            ?: return Result.failure(IllegalArgumentException("Observation session not found."))
-        if (session.sessionStatus == ObservationSessionStatus.COMPLETED.name ||
-            session.sessionStatus == ObservationSessionStatus.CANCELLED.name
-        ) {
-            return Result.success(session)
+        val transition = try {
+            localDb.withTransaction {
+                val session = localDb.observationSessionDao().getById(sessionId)
+                    ?: throw IllegalArgumentException("Observation session not found.")
+                if (session.sessionStatus == ObservationSessionStatus.COMPLETED.name ||
+                    session.sessionStatus == ObservationSessionStatus.CANCELLED.name
+                ) {
+                    return@withTransaction session to false
+                }
+                val now = System.currentTimeMillis()
+                val finalTotal = if (session.sessionStatus == ObservationSessionStatus.ACTIVE.name) {
+                    val segStart = session.pausedAtMs ?: session.startedAtMs
+                    session.accumulatedActiveMs + (now - segStart).coerceAtLeast(0L)
+                } else {
+                    session.accumulatedActiveMs
+                }
+                val line = "[${formatTime(now)}] Session stopped (total active ${finalTotal / 1000}s, ${session.checksExecuted} checks)."
+                val updated = session.copy(
+                    sessionStatus = ObservationSessionStatus.COMPLETED.name,
+                    endedAtMs = now,
+                    accumulatedActiveMs = finalTotal,
+                    lastActivity = line,
+                    executionHistory = "$line\n${session.executionHistory}".take(2500)
+                )
+                localDb.observationSessionDao().upsert(updated)
+                updated to true
+            }
+        } catch (failure: IllegalArgumentException) {
+            return Result.failure(failure)
         }
-
-        val now = System.currentTimeMillis()
-        val finalTotal = if (session.sessionStatus == ObservationSessionStatus.ACTIVE.name) {
-            val segStart = session.pausedAtMs ?: session.startedAtMs
-            session.accumulatedActiveMs + (now - segStart).coerceAtLeast(0L)
-        } else {
-            session.accumulatedActiveMs
-        }
-
-        val line = "[${formatTime(now)}] Session stopped (total active ${finalTotal / 1000}s, ${session.checksExecuted} checks)."
-        val updated = session.copy(
-            sessionStatus = ObservationSessionStatus.COMPLETED.name,
-            endedAtMs = now,
-            accumulatedActiveMs = finalTotal,
-            lastActivity = line,
-            executionHistory = "$line\n${session.executionHistory}".take(2500)
-        )
-        localDb.observationSessionDao().upsert(updated)
-        scheduler.cancelPlatformWork(session.platformId)
-        localDb.systemActivityDao().insert(
-            SystemActivityEntity(
-                activityId = "act-${UUID.randomUUID().toString().take(8)}",
-                activityType = "OBSERVATION_SESSION_COMPLETED",
-                platformId = session.platformId,
-                categoryId = session.categoryId,
-                summary = line,
-                severity = ActivitySeverity.INFO.name,
-                createdAtMs = now
+        val updated = transition.first
+        if (transition.second) {
+            scheduler.cancelPlatformWork(updated.platformId)
+            val line = updated.lastActivity
+            localDb.systemActivityDao().insert(
+                SystemActivityEntity(
+                    activityId = "act-${UUID.randomUUID().toString().take(8)}",
+                    activityType = "OBSERVATION_SESSION_COMPLETED",
+                    platformId = updated.platformId,
+                    categoryId = updated.categoryId,
+                    summary = line,
+                    severity = ActivitySeverity.INFO.name,
+                    createdAtMs = updated.endedAtMs ?: System.currentTimeMillis()
+                )
             )
-        )
-        auditCallback("OBSERVATION_SESSION_STOPPED", "SESSION", sessionId, "COMPLETED", line)
+            auditCallback("OBSERVATION_SESSION_STOPPED", "SESSION", sessionId, "COMPLETED", line)
+        }
         return Result.success(updated)
     }
 
@@ -662,88 +748,110 @@ class OmegaAcquisitionCoordinator(
                 createdAtMs = now,
                 completedAtMs = now
             )
-            localDb.importJobDao().upsert(failedJob)
+            localDb.withTransaction {
+                localDb.importJobDao().upsert(failedJob)
+            }
             auditCallback("MANUAL_IMPORT_REJECTED", "IMPORT_JOB", importId, "FAILED", failedJob.errorReport.take(240))
             return Result.failure(IllegalArgumentException(preview.errors.firstOrNull() ?: "Import validation failed."))
         }
 
-        val finalStatus = if (preview.errors.isEmpty()) ImportJobStatus.COMPLETED else ImportJobStatus.PARTIAL
-        val invalidCount = (preview.totalRows - preview.validRows.size - preview.duplicateRowCount).coerceAtLeast(0)
-        val job = ImportJobEntity(
-            importId = importId,
-            platformId = platformId,
-            categoryId = categoryId,
-            format = preview.format,
-            sourceLabel = preview.sourceLabel,
-            jobStatus = finalStatus.name,
-            totalRows = preview.totalRows,
-            validRows = preview.validRows.size,
-            duplicateRows = preview.duplicateRowCount,
-            invalidRows = invalidCount,
-            contentSha256 = preview.contentSha256,
-            errorReport = preview.errors.joinToString("\n").take(2000),
-            previewJson = preview.previewJson,
-            importedByUid = actorUid,
-            createdAtMs = now,
-            completedAtMs = now
-        )
-        localDb.importJobDao().upsert(job)
-
-        localDb.platformDao().upsert(
-            platform.copy(
-                connectionStatus = PlatformConnectionStatus.DATA_VERIFIED.name,
-                lastSuccessfulObservationMs = now,
-                lastAttemptedObservationMs = now,
-                dataAvailability = "MANUAL_IMPORT_VERIFIED",
-                dataQualityScore = if (finalStatus == ImportJobStatus.COMPLETED) 100 else 80,
-                reliabilityScore = maxOf(platform.reliabilityScore, 85),
-                latestError = null,
-                updatedAtMs = now
-            )
-        )
-
-        val pipelineRes = eventPipeline.processManualImportRows(
-            platformId = platformId,
-            categoryId = categoryId,
-            format = preview.format,
-            sourceLabel = preview.sourceLabel,
-            rows = preview.validRows,
-            observedAtMs = now
-        )
-
-        localDb.sourceDiagnosticDao().insert(
-            SourceDiagnosticEntity(
-                diagnosticId = "diag-${UUID.randomUUID().toString().take(10)}",
-                platformId = platformId,
-                diagnosticType = "MANUAL_IMPORT_${preview.format}",
-                severity = if (finalStatus == ImportJobStatus.COMPLETED && pipelineRes.recordsRejected == 0) {
-                    ActivitySeverity.SUCCESS.name
-                } else {
-                    ActivitySeverity.WARNING.name
-                },
-                payloadFingerprint = preview.contentSha256,
-                message = "Validated ${preview.validRows.size}/${preview.totalRows} row(s) from ${preview.sourceLabel}; normalized ${pipelineRes.recordsNormalized} (${pipelineRes.recordsVerified} verified, ${pipelineRes.recordsPartiallyVerified} partial, ${pipelineRes.recordsDuplicated} duplicate, ${pipelineRes.recordsRequiringReview} review, ${pipelineRes.recordsRejected} rejected).",
-                createdAtMs = now
-            )
-        )
-
-        localDb.systemActivityDao().insert(
-            SystemActivityEntity(
-                activityId = "act-${UUID.randomUUID().toString().take(8)}",
-                activityType = "MANUAL_IMPORT_COMMITTED",
+        // The import job, Phase 3 event writes, platform status and audit-facing
+        // local records form one unit. A failure at any point must leave none of
+        // the import's success state committed.
+        val committed = localDb.withTransaction {
+            val pipelineRes = eventPipeline.processManualImportRows(
                 platformId = platformId,
                 categoryId = categoryId,
-                summary = "${platform.name}: ${preview.validRows.size}/${preview.totalRows} ${preview.format} row(s) imported -> ${pipelineRes.recordsNormalized} normalized (${pipelineRes.recordsVerified} verified, ${pipelineRes.recordsDuplicated} duplicate).",
-                severity = ActivitySeverity.SUCCESS.name,
-                createdAtMs = now
+                format = preview.format,
+                sourceLabel = preview.sourceLabel,
+                rows = preview.validRows,
+                observedAtMs = now
             )
-        )
 
+            val acceptedEventCount = pipelineRes.recordsVerified +
+                pipelineRes.recordsPartiallyVerified + pipelineRes.recordsDuplicated
+            val requiresReview = pipelineRes.recordsRequiringReview > 0 || pipelineRes.recordsRejected > 0
+            val finalStatus = if (preview.errors.isEmpty() && !requiresReview) {
+                ImportJobStatus.COMPLETED
+            } else {
+                ImportJobStatus.PARTIAL
+            }
+            val invalidCount = (preview.totalRows - preview.validRows.size - preview.duplicateRowCount).coerceAtLeast(0)
+            val job = ImportJobEntity(
+                importId = importId,
+                platformId = platformId,
+                categoryId = categoryId,
+                format = preview.format,
+                sourceLabel = preview.sourceLabel,
+                jobStatus = finalStatus.name,
+                totalRows = preview.totalRows,
+                validRows = preview.validRows.size,
+                duplicateRows = preview.duplicateRowCount,
+                invalidRows = invalidCount,
+                contentSha256 = preview.contentSha256,
+                errorReport = (preview.errors + listOfNotNull(pipelineRes.errorSummary)).joinToString("\n").take(2000),
+                previewJson = preview.previewJson,
+                importedByUid = actorUid,
+                createdAtMs = now,
+                completedAtMs = now
+            )
+            localDb.importJobDao().upsert(job)
+
+            val verified = acceptedEventCount > 0
+            val updatedPlatform = platform.copy(
+                connectionStatus = if (verified) PlatformConnectionStatus.DATA_VERIFIED.name
+                    else platform.connectionStatus,
+                lastSuccessfulObservationMs = if (verified) now else platform.lastSuccessfulObservationMs,
+                lastAttemptedObservationMs = now,
+                dataAvailability = if (verified) "MANUAL_IMPORT_VERIFIED" else "MANUAL_IMPORT_REVIEW_REQUIRED",
+                dataQualityScore = when {
+                    !verified -> 0
+                    finalStatus == ImportJobStatus.COMPLETED -> 100
+                    else -> 80
+                },
+                reliabilityScore = if (verified) maxOf(platform.reliabilityScore, 85) else platform.reliabilityScore,
+                latestError = if (verified && !requiresReview) null
+                    else (pipelineRes.errorSummary ?: "Imported rows did not pass full Phase 3 verification.").take(240),
+                updatedAtMs = now
+            )
+            localDb.platformDao().upsert(updatedPlatform)
+
+            localDb.sourceDiagnosticDao().insert(
+                SourceDiagnosticEntity(
+                    diagnosticId = "diag-${UUID.randomUUID().toString().take(10)}",
+                    platformId = platformId,
+                    diagnosticType = "MANUAL_IMPORT_${preview.format}",
+                    severity = if (verified && finalStatus == ImportJobStatus.COMPLETED) {
+                        ActivitySeverity.SUCCESS.name
+                    } else {
+                        ActivitySeverity.WARNING.name
+                    },
+                    payloadFingerprint = preview.contentSha256,
+                    message = "Validated ${preview.validRows.size}/${preview.totalRows} row(s) from ${preview.sourceLabel}; normalized ${pipelineRes.recordsNormalized} (${pipelineRes.recordsVerified} verified, ${pipelineRes.recordsPartiallyVerified} partial, ${pipelineRes.recordsDuplicated} duplicate, ${pipelineRes.recordsRequiringReview} review, ${pipelineRes.recordsRejected} rejected).",
+                    createdAtMs = now
+                )
+            )
+
+            localDb.systemActivityDao().insert(
+                SystemActivityEntity(
+                    activityId = "act-${UUID.randomUUID().toString().take(8)}",
+                    activityType = "MANUAL_IMPORT_COMMITTED",
+                    platformId = platformId,
+                    categoryId = categoryId,
+                    summary = "${platform.name}: ${preview.validRows.size}/${preview.totalRows} ${preview.format} row(s) imported -> ${pipelineRes.recordsNormalized} normalized (${pipelineRes.recordsVerified} verified, ${pipelineRes.recordsDuplicated} duplicate, ${pipelineRes.recordsRequiringReview} review, ${pipelineRes.recordsRejected} rejected).",
+                    severity = if (verified && finalStatus == ImportJobStatus.COMPLETED) ActivitySeverity.SUCCESS.name else ActivitySeverity.WARNING.name,
+                    createdAtMs = now
+                )
+            )
+            Triple(job, updatedPlatform, pipelineRes)
+        }
+
+        val (job, _, pipelineRes) = committed
         auditCallback(
             "MANUAL_IMPORT_COMMITTED",
             "IMPORT_JOB",
             importId,
-            finalStatus.name,
+            job.jobStatus,
             "Platform=$platformId; Format=${preview.format}; Valid=${preview.validRows.size}/${preview.totalRows}; Normalized=${pipelineRes.recordsNormalized}; Verified=${pipelineRes.recordsVerified}"
         )
         return Result.success(job)
