@@ -36,6 +36,7 @@ import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.BeforeClass
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -50,7 +51,17 @@ class OmegaWorkManagerTest {
     @Before
     fun setup() {
         context = ApplicationProvider.getApplicationContext()
-        WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        OmegaDatabase.resetForTests(context)
+    }
+
+    companion object {
+        @JvmStatic
+        @BeforeClass
+        fun initializeWorkManagerOnce() {
+            WorkManagerTestInitHelper.initializeTestWorkManager(
+                ApplicationProvider.getApplicationContext()
+            )
+        }
     }
 
     @Test
