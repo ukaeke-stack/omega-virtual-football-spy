@@ -1,5 +1,6 @@
 package com.example.data.repository
 
+import androidx.room.withTransaction
 import com.example.data.local.AcquisitionTaskHistoryEntity
 import com.example.data.local.ConnectionTestHistoryEntity
 import com.example.data.local.ImportJobEntity
@@ -476,11 +477,6 @@ class OmegaAcquisitionCoordinator(
         val category = VirtualCategory.fromId(categoryId)
             ?: return Result.failure(IllegalArgumentException("Invalid virtual category '$categoryId'."))
 
-        val existingOpen = localDb.observationSessionDao().getOpenSessionForPlatform(platformId)
-        if (existingOpen != null) {
-            return Result.failure(IllegalStateException("${platform.name} already has an open observation session (${existingOpen.sessionStatus})."))
-        }
-
         val config = localDb.sourceConfigDao().getByPlatformId(platformId)
         val method = IntegrationMethod.fromRaw(config?.integrationMethod ?: platform.integrationType)
         val now = System.currentTimeMillis()
@@ -499,7 +495,21 @@ class OmegaAcquisitionCoordinator(
             lastActivity = startLog,
             executionHistory = startLog
         )
-        localDb.observationSessionDao().upsert(session)
+        try {
+            // Serialize the open-session check and insert. Two concurrent start
+            // requests must not create overlapping sessions for one platform.
+            localDb.withTransaction {
+                val existingOpen = localDb.observationSessionDao().getOpenSessionForPlatform(platformId)
+                if (existingOpen != null) {
+                    throw IllegalStateException(
+                        "${platform.name} already has an open observation session (${existingOpen.sessionStatus})."
+                    )
+                }
+                localDb.observationSessionDao().upsert(session)
+            }
+        } catch (conflict: IllegalStateException) {
+            return Result.failure(conflict)
+        }
 
         val workId = if (schedulePeriodic) {
             val interval = config?.checkIntervalMinutes?.coerceIn(15, 1440) ?: 30
