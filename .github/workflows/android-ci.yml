@@ -78,23 +78,44 @@ jobs:
             sleep $((attempt * 20))
           done
 
-      - name: Generate ephemeral CI debug keystore
+      # Never publish an APK assembled with the placeholder Firebase templates.
+      # A distributable CI APK requires real Firebase config and a stable signing key
+      # whose SHA-1 is registered in the Firebase Android app.
+      - name: Check distributable build secrets
+        id: distributable
+        shell: bash
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.OMEGA_GOOGLE_SERVICES_JSON }}
+          FIREBASE_APPLET_CONFIG_XML: ${{ secrets.OMEGA_FIREBASE_APPLET_CONFIG_XML }}
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.OMEGA_DEBUG_KEYSTORE_BASE64 }}
+          DEBUG_KEYSTORE_PASSWORD: ${{ secrets.OMEGA_DEBUG_KEYSTORE_PASSWORD }}
         run: |
-          keytool -genkeypair -v \
-            -keystore debug.keystore \
-            -storepass android \
-            -alias androiddebugkey \
-            -keypass android \
-            -dname "CN=Android Debug,O=Android,C=US" \
-            -keyalg RSA -keysize 2048 -validity 10000
+          if [ -n "$GOOGLE_SERVICES_JSON" ] && [ -n "$FIREBASE_APPLET_CONFIG_XML" ] && [ -n "$DEBUG_KEYSTORE_BASE64" ] && [ -n "$DEBUG_KEYSTORE_PASSWORD" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping APK publication: real Firebase configuration and stable signing secrets are not all configured."
+          fi
 
-      - name: Assemble debug APK
-        run: ./gradlew --no-daemon --no-configuration-cache :app:assembleDebug --console=plain
+      - name: Assemble configured debug APK
+        if: steps.distributable.outputs.ready == 'true'
+        shell: bash
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.OMEGA_GOOGLE_SERVICES_JSON }}
+          FIREBASE_APPLET_CONFIG_XML: ${{ secrets.OMEGA_FIREBASE_APPLET_CONFIG_XML }}
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.OMEGA_DEBUG_KEYSTORE_BASE64 }}
+          DEBUG_KEYSTORE_PASSWORD: ${{ secrets.OMEGA_DEBUG_KEYSTORE_PASSWORD }}
+        run: |
+          printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+          printf '%s' "$FIREBASE_APPLET_CONFIG_XML" > app/src/main/res/values/firebase_applet_config.xml
+          printf '%s' "$DEBUG_KEYSTORE_BASE64" | base64 --decode > debug.keystore
+          ./gradlew --no-daemon --no-configuration-cache :app:assembleDebug --console=plain
 
-      - name: Upload debug APK
+      - name: Upload configured debug APK
+        if: steps.distributable.outputs.ready == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: omega-virtual-football-spy-debug
+          name: omega-virtual-football-spy-configured-debug
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 7
