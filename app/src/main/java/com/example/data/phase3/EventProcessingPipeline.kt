@@ -168,8 +168,22 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
                     when (dupOutcome.duplicateType) {
                         DuplicateType.EXACT_SOURCE_DUPLICATE,
                         DuplicateType.CONTENT_DUPLICATE -> {
-                            duplicatedCount++
                             val existingId = dupOutcome.matchedEventId!!
+                            val existing = categoryList.firstOrNull { it.normalizedEventId == existingId }
+                                ?: db.normalizedEventDao().getById(existingId)
+
+                            // A byte-for-byte duplicate is not proof of valid data by itself.
+                            // Only an existing event that already passed verification can
+                            // contribute to a successful source retrieval. Rejected or
+                            // review-pending rows must never promote a connector to DATA_VERIFIED.
+                            when {
+                                verification.status == EventVerificationStatus.REJECTED -> rejectedCount++
+                                existing?.verificationStatus == EventVerificationStatus.VERIFIED.name ||
+                                    existing?.verificationStatus == EventVerificationStatus.PARTIALLY_VERIFIED.name -> duplicatedCount++
+                                existing?.verificationStatus == EventVerificationStatus.REQUIRES_REVIEW.name -> requiresReviewCount++
+                                else -> rejectedCount++
+                            }
+
                             db.duplicateDetectionRecordDao().insert(
                                 DuplicateDetectionRecordEntity(
                                     duplicateId = "dup-${UUID.randomUUID().toString().take(10)}",
