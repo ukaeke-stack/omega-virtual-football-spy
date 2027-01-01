@@ -36,7 +36,11 @@ object HistoricalVaultManager {
 
             val existingHist = historicalDao.getByNormalizedId(normalizedEvent.normalizedEventId)
             val histEventId = existingHist?.historicalEventId ?: "hist-${UUID.randomUUID().toString().take(12)}"
-            val seq = (existingHist?.observationCount ?: 0) + 1
+            // The observation table is the source of truth for sequence allocation.
+            // The denormalized event counter may be stale after older versions or recovery.
+            val priorObservations = existingHist?.let { obsDao.getForEvent(histEventId) }.orEmpty()
+            val seq = (priorObservations.maxOfOrNull { it.observationSequence } ?: 0) + 1
+            val observationCount = priorObservations.size + 1
 
             val histRecord = HistoricalEventRecordEntity(
                 historicalEventId = histEventId,
@@ -62,7 +66,7 @@ object HistoricalVaultManager {
                 sourceReference = normalizedEvent.sourceReference,
                 rawPayload = normalizedEvent.rawPayload,
                 rawPayloadSha256 = normalizedEvent.rawPayloadSha256,
-                observationCount = seq,
+                observationCount = observationCount,
                 archivedAtMs = now
             )
             historicalDao.upsert(histRecord)
@@ -211,13 +215,18 @@ object HistoricalVaultManager {
 
         // Page through historical records instead of issuing N+1 per-event queries
         var missingObs = 0
+        var observationCountMismatch = 0
         var offset = 0
         while (offset < totalChecked) {
             val page = db.historicalEventRecordDao().getPage(EXPORT_PAGE_SIZE, offset)
             if (page.isEmpty()) break
             page.forEach { ev ->
-                if ((groupedCounts[ev.historicalEventId] ?: 0) == 0) {
+                val actualCount = groupedCounts[ev.historicalEventId] ?: 0
+                if (actualCount == 0) {
                     missingObs++
+                }
+                if (actualCount != ev.observationCount) {
+                    observationCountMismatch++
                 }
             }
             offset += page.size
@@ -229,7 +238,7 @@ object HistoricalVaultManager {
         val lastSeqByEvent = mutableMapOf<String, Int>()
         val lastObservedAtByEvent = mutableMapOf<String, Long>()
         val lastRecordedAtByEvent = mutableMapOf<String, Long>()
-        var chronoAnomaly = 0
+        var chronoAnomaly = observationCountMismatch
         allObs.forEach { obs ->
             val prevSeq = lastSeqByEvent[obs.historicalEventId]
             val prevObservedAt = lastObservedAtByEvent[obs.historicalEventId]
