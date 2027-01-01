@@ -223,16 +223,29 @@ object HistoricalVaultManager {
             offset += page.size
         }
 
-        // Single chronological scan across observations to detect sequence/timestamp inversions
+        // Scan in per-event sequence order. Detect duplicate/gapped sequence numbers
+        // and timestamps that move backwards relative to the preceding observation.
         val allObs = db.historicalObservationDao().getAllChronological()
         val lastSeqByEvent = mutableMapOf<String, Int>()
+        val lastObservedAtByEvent = mutableMapOf<String, Long>()
+        val lastRecordedAtByEvent = mutableMapOf<String, Long>()
         var chronoAnomaly = 0
         allObs.forEach { obs ->
             val prevSeq = lastSeqByEvent[obs.historicalEventId]
-            if (prevSeq != null && obs.observationSequence < prevSeq) {
+            val prevObservedAt = lastObservedAtByEvent[obs.historicalEventId]
+            val prevRecordedAt = lastRecordedAtByEvent[obs.historicalEventId]
+            if (prevSeq != null && obs.observationSequence != prevSeq + 1) {
+                chronoAnomaly++
+            }
+            if (prevObservedAt != null && obs.observedAtMs < prevObservedAt) {
+                chronoAnomaly++
+            }
+            if (prevRecordedAt != null && obs.recordedAtMs < prevRecordedAt) {
                 chronoAnomaly++
             }
             lastSeqByEvent[obs.historicalEventId] = obs.observationSequence
+            lastObservedAtByEvent[obs.historicalEventId] = obs.observedAtMs
+            lastRecordedAtByEvent[obs.historicalEventId] = obs.recordedAtMs
         }
 
         val conflictSource = db.eventDiscrepancyRecordDao().getAll().count { !it.isResolved }
