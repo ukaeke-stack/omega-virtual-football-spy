@@ -526,12 +526,32 @@ internal suspend fun reconcilePendingAcquisitionTasks(
 ): Int = withContext(Dispatchers.IO) {
     val dao = db.acquisitionTaskHistoryDao()
     var changedRows = 0
-    for (task in dao.getAllPending()) {
+
+    // One WorkManager request can have only one current execution. Older builds
+    // created multiple unfinished Room rows for retries; close those duplicates
+    // and retain the newest row as the authoritative history record.
+    val pendingByRequest = dao.getAllPending().groupBy { it.workRequestId }
+    for ((workRequestId, pendingRows) in pendingByRequest) {
         val workUuid = try {
-            UUID.fromString(task.workRequestId)
+            UUID.fromString(workRequestId)
         } catch (_: IllegalArgumentException) {
             continue
         }
+        val orderedRows = pendingRows.sortedWith(
+            compareByDescending<AcquisitionTaskHistoryEntity> { it.scheduledAtMs }
+                .thenByDescending { it.taskId }
+        )
+        val authoritativeTask = orderedRows.firstOrNull() ?: continue
+        for (duplicate in orderedRows.drop(1)) {
+            changedRows += dao.completePendingTask(
+                taskId = duplicate.taskId,
+                status = AcquisitionTaskStatus.CANCELLED.name,
+                summary = "Recovered: superseded duplicate unfinished history row for the same WorkManager request.",
+                errorMessage = null,
+                completedAtMs = nowMs
+            )
+        }
+
         val info = try {
             workManager.getWorkInfoById(workUuid).get()
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -554,7 +574,7 @@ internal suspend fun reconcilePendingAcquisitionTasks(
                     "Recovered: WorkManager confirms the task is still enqueued."
                 }
                 changedRows += dao.updatePendingTaskState(
-                    taskId = task.taskId,
+                    taskId = authoritativeTask.taskId,
                     status = status.name,
                     summary = summary,
                     errorMessage = null,
@@ -563,7 +583,7 @@ internal suspend fun reconcilePendingAcquisitionTasks(
             }
             androidx.work.WorkInfo.State.RUNNING -> {
                 changedRows += dao.updatePendingTaskState(
-                    taskId = task.taskId,
+                    taskId = authoritativeTask.taskId,
                     status = AcquisitionTaskStatus.RUNNING.name,
                     summary = "Recovered: WorkManager confirms the task is currently running.",
                     errorMessage = null,
@@ -572,7 +592,7 @@ internal suspend fun reconcilePendingAcquisitionTasks(
             }
             androidx.work.WorkInfo.State.BLOCKED -> {
                 changedRows += dao.updatePendingTaskState(
-                    taskId = task.taskId,
+                    taskId = authoritativeTask.taskId,
                     status = AcquisitionTaskStatus.ENQUEUED.name,
                     summary = "Recovered: WorkManager has the task blocked pending prerequisites.",
                     errorMessage = null,
@@ -581,7 +601,7 @@ internal suspend fun reconcilePendingAcquisitionTasks(
             }
             androidx.work.WorkInfo.State.SUCCEEDED -> {
                 changedRows += dao.completePendingTask(
-                    taskId = task.taskId,
+                    taskId = authoritativeTask.taskId,
                     status = AcquisitionTaskStatus.SUCCEEDED.name,
                     summary = "Recovered: WorkManager reports successful completion.",
                     errorMessage = null,
@@ -590,7 +610,7 @@ internal suspend fun reconcilePendingAcquisitionTasks(
             }
             androidx.work.WorkInfo.State.FAILED -> {
                 changedRows += dao.completePendingTask(
-                    taskId = task.taskId,
+                    taskId = authoritativeTask.taskId,
                     status = AcquisitionTaskStatus.FAILED.name,
                     summary = "Recovered: WorkManager reports failed execution.",
                     errorMessage = "Worker terminated before task history was finalized.",
@@ -599,7 +619,7 @@ internal suspend fun reconcilePendingAcquisitionTasks(
             }
             androidx.work.WorkInfo.State.CANCELLED -> {
                 changedRows += dao.completePendingTask(
-                    taskId = task.taskId,
+                    taskId = authoritativeTask.taskId,
                     status = AcquisitionTaskStatus.CANCELLED.name,
                     summary = "Recovered: WorkManager reports cancelled execution.",
                     errorMessage = null,
@@ -610,4 +630,3 @@ internal suspend fun reconcilePendingAcquisitionTasks(
     }
     changedRows
 }
-
