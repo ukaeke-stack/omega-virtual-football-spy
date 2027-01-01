@@ -5,6 +5,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.work.ListenableWorker
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.testing.TestListenableWorkerBuilder
 import androidx.work.testing.WorkManagerTestInitHelper
 import androidx.work.workDataOf
@@ -21,6 +22,7 @@ import com.example.data.remote.PlatformConnectorTester
 import com.example.data.security.SourceUrlValidator
 import com.example.worker.OmegaConnectionCheckWorker
 import com.example.worker.OmegaWorkScheduler
+import com.example.worker.reconcilePendingAcquisitionTasks
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.InetAddress
@@ -105,6 +107,41 @@ class OmegaWorkManagerTest {
         dao.upsert(nextPeriodicExecution)
         assertEquals(nextPeriodicExecution.taskId, dao.getPendingForWorkRequest(workId)?.taskId)
         assertEquals(2, dao.getForWorkRequest(workId).size)
+    }
+
+    @Test
+    fun `task history reconciliation preserves active work and closes cancelled orphan rows`() = runBlocking {
+        val db = OmegaDatabase.getInstance(context)
+        val wm = WorkManager.getInstance(context)
+        val request = OneTimeWorkRequestBuilder<OmegaConnectionCheckWorker>()
+            .setInitialDelay(1, TimeUnit.DAYS)
+            .build()
+        wm.enqueue(request).result.get()
+
+        val dao = db.acquisitionTaskHistoryDao()
+        val task = AcquisitionTaskHistoryEntity(
+            taskId = "task-reconcile-cancelled",
+            workRequestId = request.id.toString(),
+            uniqueWorkName = "omega_once_reconcile_test",
+            platformId = "sportybet",
+            triggerType = "ONE_TIME",
+            taskStatus = AcquisitionTaskStatus.RUNNING.name,
+            attemptCount = 1,
+            executionSummary = "Worker process stopped unexpectedly.",
+            scheduledAtMs = 100L
+        )
+        dao.upsert(task)
+
+        reconcilePendingAcquisitionTasks(db, wm, 200L)
+        assertEquals("Active ENQUEUED work must remain pending.", null, dao.getForWorkRequest(request.id.toString()).single().completedAtMs)
+        assertEquals(AcquisitionTaskStatus.RUNNING.name, dao.getForWorkRequest(request.id.toString()).single().taskStatus)
+
+        wm.cancelWorkById(request.id).result.get()
+        reconcilePendingAcquisitionTasks(db, wm, 300L)
+        val recovered = dao.getForWorkRequest(request.id.toString()).single()
+        assertEquals(AcquisitionTaskStatus.CANCELLED.name, recovered.taskStatus)
+        assertEquals(300L, recovered.completedAtMs)
+        assertEquals(null, dao.getPendingForWorkRequest(request.id.toString()))
     }
 
     @Test
