@@ -102,6 +102,46 @@ class Phase4VaultTest {
     }
 
     @Test
+    fun `integrity check detects duplicate observation sequence numbers`() = runBlocking {
+        val db = newInMemoryDb()
+        try {
+            val payload = """
+                {
+                  "events": [
+                    {
+                      "eventId": "integrity-sequence-evt",
+                      "categoryId": "scheduled_virtual",
+                      "homeTeam": "North City",
+                      "awayTeam": "South United",
+                      "homeScore": 1,
+                      "awayScore": 0,
+                      "eventStatus": "Live",
+                      "scheduledKickoff": "2026-04-03T15:00:00Z"
+                    }
+                  ]
+                }
+            """.trimIndent()
+            EventProcessingPipeline(db).processAcquiredPayload(
+                "sportybet", "AUTHORIZED_API", payload, "https://api.example.com",
+                VirtualCategory.SCHEDULED_VIRTUAL.id
+            )
+            val original = db.historicalObservationDao().getAllChronological().single()
+            db.historicalObservationDao().insert(
+                original.copy(
+                    observationId = "obs-intentional-duplicate-sequence",
+                    recordedAtMs = original.recordedAtMs + 1
+                )
+            )
+
+            val report = HistoricalVaultManager.runIntegrityCheck(db)
+            assertEquals("WARNING", report.status)
+            assertTrue("Duplicate sequence must be counted as a chronology anomaly", report.chronologicalAnomalyCount > 0)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun `corrections enforce RBAC and preserve audit trail without overwriting vault records`() = runBlocking {
         val db = newInMemoryDb()
         try {
