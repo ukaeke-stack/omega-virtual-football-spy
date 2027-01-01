@@ -522,16 +522,27 @@ class PermittedWebObservationConnector(
 
         val homeFromObject = extractTeamName(obj.opt("homeTeam"))
         val awayFromObject = extractTeamName(obj.opt("awayTeam"))
+        val nameWithoutVirtualPrefix = obj.optString("name").replace(
+            Regex("""^\s*(?:virtual\s+(?:football|soccer)|e-?football|simulated\s+(?:football|soccer))\s*[:\-–]\s*""", RegexOption.IGNORE_CASE),
+            ""
+        )
         val nameMatch = Regex("""^\s*(.+?)\s+(?:vs?\.?|v)\s+(.+?)\s*$""", RegexOption.IGNORE_CASE)
-            .find(obj.optString("name"))
+            .find(nameWithoutVirtualPrefix)
         val home = homeFromObject.ifBlank { nameMatch?.groupValues?.getOrNull(1).orEmpty().trim() }
         val away = awayFromObject.ifBlank { nameMatch?.groupValues?.getOrNull(2).orEmpty().trim() }
         val normalizedHome = home.lowercase().replace(Regex("""[^a-z0-9]"""), "")
         val normalizedAway = away.lowercase().replace(Regex("""[^a-z0-9]"""), "")
         // Presence of empty JSON-LD properties is not proof of a real event.
         // Both distinct teams must be identifiable before the page is DATA_VERIFIED.
-        return home.isNotBlank() && away.isNotBlank() &&
-            normalizedHome.isNotBlank() && normalizedAway.isNotBlank() &&
-            normalizedHome != normalizedAway
+        if (home.isBlank() || away.isBlank() ||
+            normalizedHome.isBlank() || normalizedAway.isBlank() ||
+            normalizedHome == normalizedAway
+        ) return false
+
+        // Normalize the derived team names into explicit fields for Phase 3 extraction;
+        // otherwise the "Virtual Football:" prefix could be mistaken for a team name.
+        if (homeFromObject.isBlank()) obj.put("homeTeam", home)
+        if (awayFromObject.isBlank()) obj.put("awayTeam", away)
+        return true
     }
 }
