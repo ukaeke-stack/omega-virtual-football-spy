@@ -522,7 +522,7 @@ class PermittedWebObservationConnector(
 
         val homeFromObject = extractTeamName(obj.opt("homeTeam"))
         val awayFromObject = extractTeamName(obj.opt("awayTeam"))
-        val nameMatch = Regex("""^\\s*(.+?)\\s+(?:vs?\\.?|v)\\s+(.+?)\\s*$""", RegexOption.IGNORE_CASE)
+        val nameMatch = Regex("""^\s*(.+?)\s+(?:vs?\.?|v)\s+(.+?)\s*$""", RegexOption.IGNORE_CASE)
             .find(obj.optString("name"))
         val home = homeFromObject.ifBlank { nameMatch?.groupValues?.getOrNull(1).orEmpty().trim() }
         val away = awayFromObject.ifBlank { nameMatch?.groupValues?.getOrNull(2).orEmpty().trim() }
