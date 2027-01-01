@@ -76,7 +76,7 @@ class OmegaWorkManagerTest {
         val db = OmegaDatabase.getInstance(context)
         val validJson = """{"events":[{"eventId":"wk-1","homeTeam":"City Blue","awayTeam":"United Red","homeScore":3,"awayScore":0}]}"""
         val okResp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${validJson.length}\r\n\r\n$validJson"
-        val invalidJson = """{"events":[{"eventId":"wk-invalid-1","homeTeam":"","awayTeam":"","homeScore":1,"awayScore":0}]}"""
+        val invalidJson = """{"events":[{"eventId":"wk-invalid-1","categoryId":"not_a_virtual_category","homeTeam":"City Blue","awayTeam":"United Red","homeScore":1,"awayScore":0}]}"""
         val invalidResp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${invalidJson.length}\r\n\r\n$invalidJson"
         val transientResp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"
 
