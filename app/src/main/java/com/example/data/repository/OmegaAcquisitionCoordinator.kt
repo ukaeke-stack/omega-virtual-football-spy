@@ -554,25 +554,31 @@ class OmegaAcquisitionCoordinator(
         if (!actorRole.canOperateObservations()) {
             return Result.failure(SecurityException("Permission denied: Analyst or Administrator role required."))
         }
-        val session = localDb.observationSessionDao().getById(sessionId)
-            ?: return Result.failure(IllegalArgumentException("Observation session not found."))
-        if (session.sessionStatus != ObservationSessionStatus.ACTIVE.name) {
-            return Result.failure(IllegalStateException("Only ACTIVE sessions can be paused."))
+        val updated = try {
+            localDb.withTransaction {
+                val session = localDb.observationSessionDao().getById(sessionId)
+                    ?: throw IllegalArgumentException("Observation session not found.")
+                if (session.sessionStatus != ObservationSessionStatus.ACTIVE.name) {
+                    throw IllegalStateException("Only ACTIVE sessions can be paused.")
+                }
+                val now = System.currentTimeMillis()
+                val segmentStart = session.pausedAtMs ?: session.startedAtMs
+                val delta = (now - segmentStart).coerceAtLeast(0L)
+                val line = "[${formatTime(now)}] Session paused (elapsed ${delta / 1000}s in segment)."
+                session.copy(
+                    sessionStatus = ObservationSessionStatus.PAUSED.name,
+                    pausedAtMs = now,
+                    accumulatedActiveMs = session.accumulatedActiveMs + delta,
+                    lastActivity = line,
+                    executionHistory = "$line\n${session.executionHistory}".take(2500)
+                ).also { localDb.observationSessionDao().upsert(it) }
+            }
+        } catch (failure: IllegalArgumentException) {
+            return Result.failure(failure)
+        } catch (failure: IllegalStateException) {
+            return Result.failure(failure)
         }
-
-        val now = System.currentTimeMillis()
-        val segmentStart = session.pausedAtMs ?: session.startedAtMs
-        val delta = (now - segmentStart).coerceAtLeast(0L)
-        val line = "[${formatTime(now)}] Session paused (elapsed ${delta / 1000}s in segment)."
-        val updated = session.copy(
-            sessionStatus = ObservationSessionStatus.PAUSED.name,
-            pausedAtMs = now,
-            accumulatedActiveMs = session.accumulatedActiveMs + delta,
-            lastActivity = line,
-            executionHistory = "$line\n${session.executionHistory}".take(2500)
-        )
-        localDb.observationSessionDao().upsert(updated)
-        auditCallback("OBSERVATION_SESSION_PAUSED", "SESSION", sessionId, "PAUSED", line)
+        auditCallback("OBSERVATION_SESSION_PAUSED", "SESSION", sessionId, "PAUSED", updated.lastActivity)
         return Result.success(updated)
     }
 
@@ -584,23 +590,36 @@ class OmegaAcquisitionCoordinator(
         if (!actorRole.canOperateObservations()) {
             return Result.failure(SecurityException("Permission denied: Analyst or Administrator role required."))
         }
-        val session = localDb.observationSessionDao().getById(sessionId)
-            ?: return Result.failure(IllegalArgumentException("Observation session not found."))
-        if (session.sessionStatus != ObservationSessionStatus.PAUSED.name) {
-            return Result.failure(IllegalStateException("Only PAUSED sessions can be resumed."))
+        val updated = try {
+            localDb.withTransaction {
+                val session = localDb.observationSessionDao().getById(sessionId)
+                    ?: throw IllegalArgumentException("Observation session not found.")
+                if (session.sessionStatus != ObservationSessionStatus.PAUSED.name) {
+                    throw IllegalStateException("Only PAUSED sessions can be resumed.")
+                }
+                val now = System.currentTimeMillis()
+                val line = "[${formatTime(now)}] Session resumed by operator."
+                session.copy(
+                    sessionStatus = ObservationSessionStatus.ACTIVE.name,
+                    pausedAtMs = now,
+                    lastActivity = line,
+                    executionHistory = "$line\n${session.executionHistory}".take(2500)
+                ).also { localDb.observationSessionDao().upsert(it) }
+            }
+        } catch (failure: IllegalArgumentException) {
+            return Result.failure(failure)
+        } catch (failure: IllegalStateException) {
+            return Result.failure(failure)
         }
-
-        val now = System.currentTimeMillis()
-        val line = "[${formatTime(now)}] Session resumed by operator."
-        val updated = session.copy(
-            sessionStatus = ObservationSessionStatus.ACTIVE.name,
-            pausedAtMs = now,
-            lastActivity = line,
-            executionHistory = "$line\n${session.executionHistory}".take(2500)
-        )
-        localDb.observationSessionDao().upsert(updated)
-        scheduler.enqueueImmediatePlatformCheck(session.platformId, sessionId, verifyData = true)
-        auditCallback("OBSERVATION_SESSION_RESUMED", "SESSION", sessionId, "ACTIVE", line)
+        val config = localDb.sourceConfigDao().getByPlatformId(updated.platformId)
+        val platform = localDb.platformDao().getById(updated.platformId)
+        val interval = config?.checkIntervalMinutes?.coerceIn(15, 1440) ?: 30
+        if (platform?.monitoringEnabled == true) {
+            scheduler.schedulePeriodicPlatformCheck(updated.platformId, interval, sessionId, verifyData = true)
+        } else {
+            scheduler.enqueueImmediatePlatformCheck(updated.platformId, sessionId, verifyData = true)
+        }
+        auditCallback("OBSERVATION_SESSION_RESUMED", "SESSION", sessionId, "ACTIVE", updated.lastActivity)
         return Result.success(updated)
     }
 
@@ -612,44 +631,52 @@ class OmegaAcquisitionCoordinator(
         if (!actorRole.canOperateObservations()) {
             return Result.failure(SecurityException("Permission denied: Analyst or Administrator role required."))
         }
-        val session = localDb.observationSessionDao().getById(sessionId)
-            ?: return Result.failure(IllegalArgumentException("Observation session not found."))
-        if (session.sessionStatus == ObservationSessionStatus.COMPLETED.name ||
-            session.sessionStatus == ObservationSessionStatus.CANCELLED.name
+        val updated = try {
+            localDb.withTransaction {
+                val session = localDb.observationSessionDao().getById(sessionId)
+                    ?: throw IllegalArgumentException("Observation session not found.")
+                if (session.sessionStatus == ObservationSessionStatus.COMPLETED.name ||
+                    session.sessionStatus == ObservationSessionStatus.CANCELLED.name
+                ) {
+                    return@withTransaction session
+                }
+                val now = System.currentTimeMillis()
+                val finalTotal = if (session.sessionStatus == ObservationSessionStatus.ACTIVE.name) {
+                    val segStart = session.pausedAtMs ?: session.startedAtMs
+                    session.accumulatedActiveMs + (now - segStart).coerceAtLeast(0L)
+                } else {
+                    session.accumulatedActiveMs
+                }
+                val line = "[${formatTime(now)}] Session stopped (total active ${finalTotal / 1000}s, ${session.checksExecuted} checks)."
+                session.copy(
+                    sessionStatus = ObservationSessionStatus.COMPLETED.name,
+                    endedAtMs = now,
+                    accumulatedActiveMs = finalTotal,
+                    lastActivity = line,
+                    executionHistory = "$line\n${session.executionHistory}".take(2500)
+                ).also { localDb.observationSessionDao().upsert(it) }
+            }
+        } catch (failure: IllegalArgumentException) {
+            return Result.failure(failure)
+        }
+        if (updated.sessionStatus == ObservationSessionStatus.COMPLETED.name &&
+            updated.endedAtMs != null
         ) {
-            return Result.success(session)
-        }
-
-        val now = System.currentTimeMillis()
-        val finalTotal = if (session.sessionStatus == ObservationSessionStatus.ACTIVE.name) {
-            val segStart = session.pausedAtMs ?: session.startedAtMs
-            session.accumulatedActiveMs + (now - segStart).coerceAtLeast(0L)
-        } else {
-            session.accumulatedActiveMs
-        }
-
-        val line = "[${formatTime(now)}] Session stopped (total active ${finalTotal / 1000}s, ${session.checksExecuted} checks)."
-        val updated = session.copy(
-            sessionStatus = ObservationSessionStatus.COMPLETED.name,
-            endedAtMs = now,
-            accumulatedActiveMs = finalTotal,
-            lastActivity = line,
-            executionHistory = "$line\n${session.executionHistory}".take(2500)
-        )
-        localDb.observationSessionDao().upsert(updated)
-        scheduler.cancelPlatformWork(session.platformId)
-        localDb.systemActivityDao().insert(
-            SystemActivityEntity(
-                activityId = "act-${UUID.randomUUID().toString().take(8)}",
-                activityType = "OBSERVATION_SESSION_COMPLETED",
-                platformId = session.platformId,
-                categoryId = session.categoryId,
-                summary = line,
-                severity = ActivitySeverity.INFO.name,
-                createdAtMs = now
+            scheduler.cancelPlatformWork(updated.platformId)
+            val line = updated.lastActivity
+            localDb.systemActivityDao().insert(
+                SystemActivityEntity(
+                    activityId = "act-${UUID.randomUUID().toString().take(8)}",
+                    activityType = "OBSERVATION_SESSION_COMPLETED",
+                    platformId = updated.platformId,
+                    categoryId = updated.categoryId,
+                    summary = line,
+                    severity = ActivitySeverity.INFO.name,
+                    createdAtMs = updated.endedAtMs
+                )
             )
-        )
-        auditCallback("OBSERVATION_SESSION_STOPPED", "SESSION", sessionId, "COMPLETED", line)
+            auditCallback("OBSERVATION_SESSION_STOPPED", "SESSION", sessionId, "COMPLETED", line)
+        }
         return Result.success(updated)
     }
 
