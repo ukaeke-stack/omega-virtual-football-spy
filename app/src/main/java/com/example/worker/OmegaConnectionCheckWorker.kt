@@ -189,7 +189,8 @@ class OmegaConnectionCheckWorker(
                     rawPayload = outcome.rawPayload,
                     sourceReference = outcome.sourceReference ?: config.apiEndpointUrl.ifBlank { config.websiteUrl },
                     defaultCategoryId = activeSession?.categoryId ?: VirtualCategory.SCHEDULED_VIRTUAL.id,
-                    observedAtMs = now
+                    observedAtMs = now,
+                    sessionId = sessionId
                 )
                 phase3Note = " | Phase 3 normalized ${proc.recordsNormalized}/${proc.recordsReceived} (${proc.recordsVerified} verified, ${proc.recordsDuplicated} dup)"
                 val acceptedEventCount = proc.recordsVerified +
