@@ -399,6 +399,54 @@ class OmegaDatabaseMigrationTest {
     }
 
     @Test
+    fun `manual import rolls back job events platform status and diagnostics on late persistence failure`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = OmegaDatabase.getInstance(context)
+        val platform = db.platformDao().getById("betking") ?: error("Seed platform missing")
+        val beforeJobs = db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM import_jobs").use { c -> c.moveToFirst(); c.getInt(0) }
+        val beforeEvents = db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM normalized_events").use { c -> c.moveToFirst(); c.getInt(0) }
+        val beforeDiagnostics = db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM source_diagnostics").use { c -> c.moveToFirst(); c.getInt(0) }
+        val payload = """
+            event_id,category_id,home_team,away_team,home_score,away_score
+            rollback-${System.nanoTime()},scheduled_virtual,Ajax V,Porto V,2,1
+        """.trimIndent()
+        db.openHelper.writableDatabase.execSQL(
+            "CREATE TRIGGER IF NOT EXISTS fail_manual_import_diagnostic BEFORE INSERT ON source_diagnostics " +
+                "WHEN NEW.diagnostic_type LIKE 'MANUAL_IMPORT_%' BEGIN SELECT RAISE(ABORT, 'forced import diagnostic failure'); END"
+        )
+        try {
+            val coordinator = OmegaAcquisitionCoordinator(
+                localDb = db,
+                connectorTester = PlatformConnectorTester(urlValidator = SourceUrlValidator(allowLoopbackForTests = true)),
+                credentialVault = OmegaCredentialVault.forTests(context),
+                scheduler = object : AcquisitionScheduler {
+                    override suspend fun schedulePeriodicPlatformCheck(platformId: String, intervalMinutes: Int, sessionId: String?, verifyData: Boolean) = "noop"
+                    override suspend fun enqueueImmediatePlatformCheck(platformId: String, sessionId: String?, verifyData: Boolean) = "noop"
+                    override fun cancelPlatformWork(platformId: String) {}
+                },
+                urlValidator = SourceUrlValidator(allowLoopbackForTests = true)
+            )
+            val result = coordinator.commitManualImport(
+                platformId = "betking",
+                categoryId = VirtualCategory.SCHEDULED_VIRTUAL.id,
+                format = "CSV",
+                sourceLabel = "rollback_test.csv",
+                rawContent = payload,
+                actorUid = "uid-analyst",
+                actorRole = UserRole.ANALYST,
+                auditCallback = { _, _, _, _, _ -> }
+            )
+            assertTrue("A forced late write failure must fail the import", result.isFailure)
+            assertEquals(beforeJobs, db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM import_jobs").use { c -> c.moveToFirst(); c.getInt(0) })
+            assertEquals(beforeEvents, db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM normalized_events").use { c -> c.moveToFirst(); c.getInt(0) })
+            assertEquals(beforeDiagnostics, db.openHelper.readableDatabase.query("SELECT COUNT(*) FROM source_diagnostics").use { c -> c.moveToFirst(); c.getInt(0) })
+            assertEquals(platform, db.platformDao().getById("betking"))
+        } finally {
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER IF EXISTS fail_manual_import_diagnostic")
+        }
+    }
+
+    @Test
     fun `firebase config and firestore instance initialize and require authenticated session`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val dbId = context.getString(R.string.firestore_database_id)
