@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.content.Context
+import androidx.work.WorkManager
 import android.util.Log
 import com.example.data.domain.OmegaCommandProcessor
 import com.example.data.local.AcquisitionTaskHistoryEntity
@@ -208,7 +209,8 @@ class OmegaRepository(
     private val urlValidator: SourceUrlValidator = SourceUrlValidator(),
     private val schedulePatternWork: (Long, String) -> String = { hours, scope -> "noop-pattern-${hours}h-$scope" },
     private val cancelPatternWork: () -> Unit = {},
-    private val operationalDispatcher: OperationalWorkDispatcher = NoOpOperationalWorkDispatcher
+    private val operationalDispatcher: OperationalWorkDispatcher = NoOpOperationalWorkDispatcher,
+    private val acquisitionWorkManager: WorkManager? = null
 ) {
     constructor(context: Context) : this(
         localDb = OmegaDatabase.getInstance(context.applicationContext),
@@ -235,7 +237,8 @@ class OmegaRepository(
         cancelPatternWork = {
             PatternAnalysisWorker.cancelPeriodic(context.applicationContext)
         },
-        operationalDispatcher = WorkManagerOperationalDispatcher(context.applicationContext)
+        operationalDispatcher = WorkManagerOperationalDispatcher(context.applicationContext),
+        acquisitionWorkManager = WorkManager.getInstance(context.applicationContext)
     )
 
     private val acquisitionCoordinator = OmegaAcquisitionCoordinator(
@@ -2517,6 +2520,27 @@ class OmegaRepository(
             set(Calendar.SECOND, 0)
             set(Calendar.MILLISECOND, 0)
         }.timeInMillis
+    }
+
+    /**
+     * Reconciles unfinished acquisition history against WorkManager after the
+     * authenticated workstation is opened. Missing/pruned work records remain
+     * pending for manual inspection rather than being falsely marked failed.
+     */
+    suspend fun reconcilePendingAcquisitionTasks(): Int {
+        val manager = acquisitionWorkManager ?: return 0
+        return try {
+            com.example.worker.reconcilePendingAcquisitionTasks(
+                db = localDb,
+                workManager = manager,
+                nowMs = System.currentTimeMillis()
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w(TAG, "Acquisition task recovery could not complete; pending rows were preserved.", error)
+            0
+        }
     }
 
     suspend fun runSystemHealthCheck(): com.example.data.security.SystemHealthSnapshot =
