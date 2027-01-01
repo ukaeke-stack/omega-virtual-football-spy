@@ -72,6 +72,35 @@ class OmegaWorkManagerTest {
     }
 
     @Test
+    fun `worker cancels stale work when its observation session no longer exists`() = runBlocking {
+        val db = OmegaDatabase.getInstance(context)
+        val platform = db.platformDao().getById("sportybet")!!
+        val markerTime = System.currentTimeMillis()
+        db.platformDao().upsert(
+            platform.copy(
+                isEnabled = true,
+                lastAttemptedObservationMs = markerTime,
+                endpointUrl = "http://127.0.0.1:1/unreachable"
+            )
+        )
+
+        val input = workDataOf(
+            OmegaConnectionCheckWorker.KEY_PLATFORM_ID to "sportybet",
+            OmegaConnectionCheckWorker.KEY_SESSION_ID to "sess-deleted-before-run",
+            OmegaConnectionCheckWorker.KEY_TRIGGER_TYPE to "PERIODIC",
+            OmegaConnectionCheckWorker.KEY_VERIFY_DATA to true,
+            OmegaConnectionCheckWorker.KEY_UNIQUE_WORK_NAME to "omega_periodic_sportybet"
+        )
+        val worker = TestListenableWorkerBuilder<OmegaConnectionCheckWorker>(context)
+            .setInputData(input)
+            .build()
+
+        assertEquals(ListenableWorker.Result.success(), worker.doWork())
+        val after = db.platformDao().getById("sportybet")!!
+        assertEquals("A stale worker must not start an unscoped connection check", markerTime, after.lastAttemptedObservationMs)
+    }
+
+    @Test
     fun `worker executes authorized data check updates active session and retries transient failures`() = runBlocking {
         val db = OmegaDatabase.getInstance(context)
         val validJson = """{"events":[{"eventId":"wk-1","homeTeam":"City Blue","awayTeam":"United Red","homeScore":3,"awayScore":0}]}"""
