@@ -8,9 +8,11 @@ import androidx.work.WorkManager
 import androidx.work.testing.TestListenableWorkerBuilder
 import androidx.work.testing.WorkManagerTestInitHelper
 import androidx.work.workDataOf
+import com.example.data.local.AcquisitionTaskHistoryEntity
 import com.example.data.local.ObservationSessionEntity
 import com.example.data.local.OmegaDatabase
 import com.example.data.local.SourceConfigEntity
+import com.example.data.model.AcquisitionTaskStatus
 import com.example.data.model.IntegrationMethod
 import com.example.data.model.ObservationSessionStatus
 import com.example.data.model.PlatformConnectionStatus
@@ -46,6 +48,62 @@ class OmegaWorkManagerTest {
     fun setup() {
         context = ApplicationProvider.getApplicationContext()
         WorkManagerTestInitHelper.initializeTestWorkManager(context)
+    }
+
+    @Test
+    fun `pending task history row is reused for retries and completed periodic runs start a new row`() = runBlocking {
+        val db = OmegaDatabase.getInstance(context)
+        val dao = db.acquisitionTaskHistoryDao()
+        val workId = "periodic-work-request-test"
+        val first = AcquisitionTaskHistoryEntity(
+            taskId = "task-periodic-first",
+            workRequestId = workId,
+            uniqueWorkName = "omega_periodic_sportybet",
+            platformId = "sportybet",
+            sessionId = "session-history-test",
+            triggerType = "PERIODIC",
+            taskStatus = AcquisitionTaskStatus.ENQUEUED.name,
+            attemptCount = 0,
+            executionSummary = "Enqueued",
+            scheduledAtMs = 100L
+        )
+        dao.upsert(first)
+
+        val pending = dao.getPendingForWorkRequest(workId)
+        assertEquals(first.taskId, pending?.taskId)
+        dao.upsert(
+            pending!!.copy(
+                taskStatus = AcquisitionTaskStatus.RETRY_SCHEDULED.name,
+                attemptCount = 1,
+                executionSummary = "Retry scheduled",
+                scheduledAtMs = 100L,
+                completedAtMs = null
+            )
+        )
+
+        val retryRow = dao.getPendingForWorkRequest(workId)
+        assertEquals(first.taskId, retryRow?.taskId)
+        assertEquals(1, retryRow?.attemptCount)
+        assertEquals(1, dao.getForWorkRequest(workId).size)
+
+        dao.upsert(
+            retryRow!!.copy(
+                taskStatus = AcquisitionTaskStatus.SUCCEEDED.name,
+                completedAtMs = 200L
+            )
+        )
+        assertEquals(null, dao.getPendingForWorkRequest(workId))
+
+        val nextPeriodicExecution = first.copy(
+            taskId = "task-periodic-second",
+            taskStatus = AcquisitionTaskStatus.RUNNING.name,
+            attemptCount = 1,
+            executionSummary = "Next periodic execution",
+            scheduledAtMs = 300L
+        )
+        dao.upsert(nextPeriodicExecution)
+        assertEquals(nextPeriodicExecution.taskId, dao.getPendingForWorkRequest(workId)?.taskId)
+        assertEquals(2, dao.getForWorkRequest(workId).size)
     }
 
     @Test
