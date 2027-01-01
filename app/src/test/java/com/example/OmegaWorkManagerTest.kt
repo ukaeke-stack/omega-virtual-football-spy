@@ -131,11 +131,23 @@ class OmegaWorkManagerTest {
             scheduledAtMs = 100L
         )
         dao.upsert(task)
+        val legacyDuplicate = task.copy(
+            taskId = "task-reconcile-legacy-duplicate",
+            taskStatus = AcquisitionTaskStatus.RETRY_SCHEDULED.name,
+            scheduledAtMs = 50L,
+            executionSummary = "Legacy duplicate retry row."
+        )
+        dao.upsert(legacyDuplicate)
 
-        assertEquals(1, reconcilePendingAcquisitionTasks(db, wm, 200L))
-        val enqueued = dao.getForWorkRequest(request.id.toString()).single()
+        assertEquals(2, reconcilePendingAcquisitionTasks(db, wm, 200L))
+        val rowsAfterFirstRecovery = dao.getForWorkRequest(request.id.toString())
+        assertEquals(2, rowsAfterFirstRecovery.size)
+        val enqueued = rowsAfterFirstRecovery.single { it.taskId == task.taskId }
         assertEquals("Active ENQUEUED work must remain pending.", null, enqueued.completedAtMs)
         assertEquals(AcquisitionTaskStatus.ENQUEUED.name, enqueued.taskStatus)
+        val duplicate = rowsAfterFirstRecovery.single { it.taskId == legacyDuplicate.taskId }
+        assertEquals(AcquisitionTaskStatus.CANCELLED.name, duplicate.taskStatus)
+        assertEquals(200L, duplicate.completedAtMs)
 
         // Repeating recovery without a WorkManager state change is idempotent.
         assertEquals(0, reconcilePendingAcquisitionTasks(db, wm, 250L))
