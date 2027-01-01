@@ -468,8 +468,8 @@ class Phase10ModelIntelligenceTest {
                 override fun isHardwareKeystoreBacked(): Boolean = false
             }
             val noOpSched = object : AcquisitionScheduler {
-                override fun schedulePeriodicPlatformCheck(platformId: String, intervalMinutes: Int, sessionId: String?, verifyData: Boolean): String = "noop"
-                override fun enqueueImmediatePlatformCheck(platformId: String, sessionId: String?, verifyData: Boolean): String = "noop"
+                override suspend fun schedulePeriodicPlatformCheck(platformId: String, intervalMinutes: Int, sessionId: String?, verifyData: Boolean): String = "noop"
+                override suspend fun enqueueImmediatePlatformCheck(platformId: String, sessionId: String?, verifyData: Boolean): String = "noop"
                 override fun cancelPlatformWork(platformId: String) {}
             }
             val execMgr = ExecutionManager(
