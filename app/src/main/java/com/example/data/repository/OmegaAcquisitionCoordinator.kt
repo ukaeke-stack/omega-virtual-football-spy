@@ -92,26 +92,65 @@ class OmegaAcquisitionCoordinator(
 
         val now = System.currentTimeMillis()
         val method = IntegrationMethod.fromRaw(config.integrationMethod.ifBlank { platform.integrationType })
-        val isDataVerified = outcome.resultingStatus == PlatformConnectionStatus.DATA_VERIFIED
-        val isReachable = outcome.websiteReachable || outcome.endpointReachable
+        val activeSession = localDb.observationSessionDao().getOpenSessionForPlatform(platformId)
+
+        // The synchronous/manual check path must enforce the same verification
+        // boundary as the background worker: source extraction alone is not
+        // sufficient to publish DATA_VERIFIED.
+        var persistedOutcome = outcome
+        var pipelineSummary = ""
+        if (verifyData && outcome.resultingStatus == PlatformConnectionStatus.DATA_VERIFIED) {
+            if (outcome.rawPayload.isNullOrBlank()) {
+                persistedOutcome = outcome.copy(
+                    resultingStatus = PlatformConnectionStatus.HTTP_REACHABLE,
+                    relevantDataRetrieved = false,
+                    validationPassed = false,
+                    message = "${outcome.message} Extracted payload was empty; data was not accepted.",
+                    failureReason = "Verified extraction returned an empty payload."
+                )
+            } else {
+                val proc = eventPipeline.processAcquiredPayload(
+                    platformId = platformId,
+                    acquisitionMethod = method.id,
+                    rawPayload = outcome.rawPayload,
+                    sourceReference = outcome.sourceReference ?: config.apiEndpointUrl.ifBlank { config.websiteUrl },
+                    defaultCategoryId = activeSession?.categoryId ?: VirtualCategory.SCHEDULED_VIRTUAL.id,
+                    observedAtMs = now
+                )
+                pipelineSummary = " | Phase 3 normalized ${proc.recordsNormalized}/${proc.recordsReceived} (${proc.recordsVerified} verified, ${proc.recordsPartiallyVerified} partial, ${proc.recordsDuplicated} dup, ${proc.recordsRejected} rejected)"
+                val acceptedEventCount = proc.recordsVerified +
+                    proc.recordsPartiallyVerified + proc.recordsDuplicated
+                if (acceptedEventCount == 0) {
+                    persistedOutcome = outcome.copy(
+                        resultingStatus = PlatformConnectionStatus.HTTP_REACHABLE,
+                        relevantDataRetrieved = false,
+                        validationPassed = false,
+                        message = "${outcome.message} No event passed Phase 3 verification; source data remains unverified.",
+                        failureReason = proc.errorSummary ?: "No events passed Phase 3 verification."
+                    )
+                }
+            }
+        }
+        val isDataVerified = persistedOutcome.resultingStatus == PlatformConnectionStatus.DATA_VERIFIED
+        val isReachable = persistedOutcome.websiteReachable || persistedOutcome.endpointReachable
 
         localDb.connectionTestHistoryDao().insert(
             ConnectionTestHistoryEntity(
                 testId = "test-${UUID.randomUUID().toString().take(10)}",
                 platformId = platformId,
                 testedMethod = method.id,
-                resultingStatus = outcome.resultingStatus.name,
-                websiteReachable = outcome.websiteReachable,
-                endpointReachable = outcome.endpointReachable,
-                authSucceeded = outcome.authSucceeded,
-                relevantDataRetrieved = outcome.relevantDataRetrieved,
-                validationPassed = outcome.validationPassed,
-                httpCode = outcome.httpCode,
-                latencyMs = outcome.latencyMs,
-                contentHash = outcome.contentHash,
-                extractedSampleCount = outcome.extractedItemCount,
-                summaryMessage = outcome.message,
-                failureReason = outcome.failureReason,
+                resultingStatus = persistedOutcome.resultingStatus.name,
+                websiteReachable = persistedOutcome.websiteReachable,
+                endpointReachable = persistedOutcome.endpointReachable,
+                authSucceeded = persistedOutcome.authSucceeded,
+                relevantDataRetrieved = persistedOutcome.relevantDataRetrieved,
+                validationPassed = persistedOutcome.validationPassed,
+                httpCode = persistedOutcome.httpCode,
+                latencyMs = persistedOutcome.latencyMs,
+                contentHash = persistedOutcome.contentHash,
+                extractedSampleCount = persistedOutcome.extractedItemCount,
+                summaryMessage = persistedOutcome.message,
+                failureReason = persistedOutcome.failureReason,
                 testedAtMs = now
             )
         )
@@ -130,7 +169,7 @@ class OmegaAcquisitionCoordinator(
         }
 
         val updatedErrorHistory = if (!isDataVerified) {
-            val entry = "[${formatTime(now)}] ${outcome.resultingStatus.label}: ${outcome.message}"
+            val entry = "[${formatTime(now)}] ${persistedOutcome.resultingStatus.label}: ${persistedOutcome.message}"
             if (platform.errorHistory.isBlank()) entry else "$entry\n${platform.errorHistory}".take(2000)
         } else {
             platform.errorHistory
@@ -138,41 +177,27 @@ class OmegaAcquisitionCoordinator(
 
         val updatedAvailability = when {
             isDataVerified -> "VERIFIED_DATA_FEED"
-            outcome.resultingStatus == PlatformConnectionStatus.HTTP_REACHABLE -> "HTTP_REACHABLE_DATA_UNVERIFIED"
-            outcome.resultingStatus == PlatformConnectionStatus.AUTHENTICATION_REQUIRED -> "AUTH_REQUIRED"
-            outcome.resultingStatus == PlatformConnectionStatus.ACCESS_RESTRICTED -> "ACCESS_RESTRICTED"
+            persistedOutcome.resultingStatus == PlatformConnectionStatus.HTTP_REACHABLE -> "HTTP_REACHABLE_DATA_UNVERIFIED"
+            persistedOutcome.resultingStatus == PlatformConnectionStatus.AUTHENTICATION_REQUIRED -> "AUTH_REQUIRED"
+            persistedOutcome.resultingStatus == PlatformConnectionStatus.ACCESS_RESTRICTED -> "ACCESS_RESTRICTED"
             method == IntegrationMethod.MANUAL_IMPORT && platform.lastSuccessfulObservationMs == null -> "MANUAL_IMPORT_READY"
             else -> "UNAVAILABLE_OR_ERROR"
         }
 
         val updated = platform.copy(
-            connectionStatus = outcome.resultingStatus.name,
+            connectionStatus = persistedOutcome.resultingStatus.name,
             lastReachabilityCheckMs = if (isReachable) now else platform.lastReachabilityCheckMs,
             lastAttemptedObservationMs = now,
             lastSuccessfulObservationMs = if (isDataVerified) now else platform.lastSuccessfulObservationMs,
-            latestError = if (isDataVerified) null else outcome.failureReason ?: outcome.message.take(240),
+            latestError = if (isDataVerified) null else persistedOutcome.failureReason ?: persistedOutcome.message.take(240),
             errorHistory = updatedErrorHistory,
             dataAvailability = updatedAvailability,
-            dataQualityScore = if (outcome.validationPassed) 100 else if (isReachable) 35 else 0,
+            dataQualityScore = if (persistedOutcome.validationPassed) 100 else if (isReachable) 35 else 0,
             reliabilityScore = reliability,
             updatedAtMs = now
         )
         localDb.platformDao().upsert(updated)
 
-        val pipelineSummary = if (verifyData && isDataVerified && !outcome.rawPayload.isNullOrBlank()) {
-            val openSession = localDb.observationSessionDao().getOpenSessionForPlatform(platformId)
-            val proc = eventPipeline.processAcquiredPayload(
-                platformId = platformId,
-                acquisitionMethod = method.id,
-                rawPayload = outcome.rawPayload,
-                sourceReference = outcome.sourceReference ?: config.apiEndpointUrl.ifBlank { config.websiteUrl },
-                defaultCategoryId = openSession?.categoryId ?: VirtualCategory.SCHEDULED_VIRTUAL.id,
-                observedAtMs = now
-            )
-            " | Phase 3 normalized ${proc.recordsNormalized}/${proc.recordsReceived} (${proc.recordsVerified} verified, ${proc.recordsPartiallyVerified} partial, ${proc.recordsDuplicated} dup, ${proc.recordsRejected} rejected)"
-        } else {
-            ""
-        }
         val finalPlatform = localDb.platformDao().getById(platformId) ?: updated
 
         localDb.sourceDiagnosticDao().insert(
@@ -185,10 +210,10 @@ class OmegaAcquisitionCoordinator(
                     isReachable -> ActivitySeverity.INFO.name
                     else -> ActivitySeverity.WARNING.name
                 },
-                httpCode = outcome.httpCode,
-                latencyMs = outcome.latencyMs,
-                payloadFingerprint = outcome.contentHash,
-                message = outcome.message + pipelineSummary,
+                httpCode = persistedOutcome.httpCode,
+                latencyMs = persistedOutcome.latencyMs,
+                payloadFingerprint = persistedOutcome.contentHash,
+                message = persistedOutcome.message + pipelineSummary,
                 createdAtMs = now
             )
         )
@@ -198,7 +223,7 @@ class OmegaAcquisitionCoordinator(
                 activityId = "act-${UUID.randomUUID().toString().take(8)}",
                 activityType = if (verifyData) "DATA_INTEGRATION_TESTED" else "REACHABILITY_TESTED",
                 platformId = finalPlatform.platformId,
-                summary = "${finalPlatform.name}: ${outcome.message}$pipelineSummary",
+                summary = "${finalPlatform.name}: ${persistedOutcome.message}$pipelineSummary",
                 severity = when {
                     isDataVerified -> ActivitySeverity.SUCCESS.name
                     isReachable -> ActivitySeverity.INFO.name
@@ -213,9 +238,9 @@ class OmegaAcquisitionCoordinator(
                 SystemNotificationEntity(
                     notificationId = "notif-${UUID.randomUUID().toString().take(8)}",
                     title = if (isReachable) "${finalPlatform.name} HTTP Reachable (Data Unverified)" else "${finalPlatform.name} Connection Alert",
-                    message = outcome.message,
+                    message = persistedOutcome.message,
                     severity = when {
-                        outcome.resultingStatus == PlatformConnectionStatus.ERROR -> "ERROR"
+                        persistedOutcome.resultingStatus == PlatformConnectionStatus.ERROR -> "ERROR"
                         isReachable -> "INFO"
                         else -> "WARNING"
                     },
@@ -229,8 +254,8 @@ class OmegaAcquisitionCoordinator(
             if (verifyData) "DATA_INTEGRATION_TESTED" else "REACHABILITY_TESTED",
             "PLATFORM",
             finalPlatform.platformId,
-            outcome.resultingStatus.name,
-            outcome.message + pipelineSummary
+            persistedOutcome.resultingStatus.name,
+            persistedOutcome.message + pipelineSummary
         )
 
         return Result.success(finalPlatform)
