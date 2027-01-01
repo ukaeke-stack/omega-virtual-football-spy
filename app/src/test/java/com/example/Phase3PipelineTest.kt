@@ -232,6 +232,50 @@ class Phase3PipelineTest {
     }
 
     @Test
+    fun `an exact duplicate of a rejected event cannot count as accepted source data`() = runBlocking {
+        val db = newInMemoryDb()
+        try {
+            val pipeline = EventProcessingPipeline(db)
+            val invalidPayload = """
+                {
+                  "events": [
+                    {
+                      "eventId": "rejected-duplicate-1",
+                      "categoryId": "scheduled_virtual",
+                      "homeTeam": "Arsenal",
+                      "awayTeam": "Arsenal FC",
+                      "homeScore": 1,
+                      "awayScore": 0,
+                      "eventStatus": "FT",
+                      "scheduledKickoff": "2026-04-01T14:00:00Z"
+                    }
+                  ]
+                }
+            """.trimIndent()
+
+            val first = pipeline.processAcquiredPayload(
+                "sportybet", "AUTHORIZED_API", invalidPayload,
+                "https://api.example.com", VirtualCategory.SCHEDULED_VIRTUAL.id
+            )
+            assertEquals(1, first.recordsRejected)
+            assertEquals(0, first.recordsDuplicated)
+
+            val second = pipeline.processAcquiredPayload(
+                "sportybet", "AUTHORIZED_API", invalidPayload,
+                "https://api.example.com", VirtualCategory.SCHEDULED_VIRTUAL.id
+            )
+            assertEquals(1, second.recordsRejected)
+            assertEquals(0, second.recordsDuplicated)
+            assertEquals(0, second.recordsVerified)
+            assertEquals(0, second.recordsPartiallyVerified)
+            assertEquals(0, db.historicalEventRecordDao().getTotalCount())
+            assertEquals(0, db.platformDao().getById("sportybet")!!.eventsObservedCount)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun `cross platform identity matching creates uncertain review candidates without auto merging and blocks cross category`() = runBlocking {
         val db = newInMemoryDb()
         try {
