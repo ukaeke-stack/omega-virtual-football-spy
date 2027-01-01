@@ -83,7 +83,7 @@ googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.W
 // Robolectric fetches Android SDK jars at test runtime. Use Maven Central's canonical
 // hostname rather than repo1.maven.org to avoid intermittent mirror/network failures.
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
-  systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+  systemProperty("robolectric.dependency.repo.url", "https://maven-central.storage-download.googleapis.com/maven2")
   testLogging {
     events("failed")
     exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
