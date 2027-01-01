@@ -108,6 +108,58 @@ class PlatformConnectorTesterTest {
     }
 
     @Test
+    fun `permitted web HEAD fallback preserves authentication and temporary failure statuses`() = runBlocking {
+        val platform = PlatformEntity(
+            "web_fallback",
+            "Example",
+            PlatformConnectionStatus.DISCONNECTED.name,
+            IntegrationMethod.PERMITTED_WEB_OBSERVATION.id
+        )
+        val config = SourceConfigEntity(
+            platformId = "web_fallback",
+            integrationMethod = IntegrationMethod.PERMITTED_WEB_OBSERVATION.id,
+            websiteUrl = "http://127.0.0.1/",
+            allowWebObservation = true
+        )
+
+        withLocalHttpServer(
+            listOf(
+                "HTTP/1.1 405 Method Not Allowed\\r\\nContent-Length: 0\\r\\n\\r\\n",
+                "HTTP/1.1 401 Unauthorized\\r\\nContent-Length: 0\\r\\n\\r\\n"
+            )
+        ) { url ->
+            val outcome = tester.executeAcquisitionCheck(
+                platform,
+                config.copy(websiteUrl = url),
+                verifyData = true,
+                authHeader = null,
+                previousContentHash = null
+            )
+            assertEquals(PlatformConnectionStatus.AUTHENTICATION_REQUIRED, outcome.resultingStatus)
+            assertEquals(401, outcome.httpCode)
+            assertTrue(outcome.websiteReachable)
+            assertFalse(outcome.relevantDataRetrieved)
+        }
+
+        withLocalHttpServer(
+            listOf(
+                "HTTP/1.1 405 Method Not Allowed\\r\\nContent-Length: 0\\r\\n\\r\\n",
+                "HTTP/1.1 429 Too Many Requests\\r\\nContent-Length: 0\\r\\n\\r\\n"
+            )
+        ) { url ->
+            val outcome = tester.executeAcquisitionCheck(
+                platform,
+                config.copy(websiteUrl = url),
+                verifyData = true,
+                authHeader = null,
+                previousContentHash = null
+            )
+            assertEquals(PlatformConnectionStatus.TEMPORARILY_UNAVAILABLE, outcome.resultingStatus)
+            assertEquals(429, outcome.httpCode)
+        }
+    }
+
+    @Test
     fun `http 401 returns AUTHENTICATION_REQUIRED`() = runBlocking {
         withLocalHttpServer(listOf("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")) { url ->
             val outcome = tester.testEndpoint("MSport", url)
