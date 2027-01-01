@@ -67,8 +67,13 @@
 ---
 
 ## 7. Failed Background-Job Recovery
-- **Stale `RUNNING` jobs (process kill/crash):** Invoke `OperationalSchedulerService.recoverStaleRunningJobs(maxAgeMs = 30m)` which transitions orphaned jobs to `FAILED`, appends a `job_state_transitions` row, logs `STALE_JOB_RECOVERED` in `audit_trail`, and emits a deduplicated warning notification.
-- **Retry exhaustion:** `OmegaConnectionCheckWorker`, `OperationalTaskWorker`, and `PatternAnalysisWorker` all enforce bounded retries (`MAX_RETRIES = 3` on pattern analysis, `retryLimit.coerceIn(0, 5)` on acquisition/operational tasks) and honor `isStopped` / `CancellationException`.
+- **Stale operational jobs:** `OperationalSchedulerService.recoverStaleRunningJobs(maxAgeMs = 30m)` transitions eligible orphaned operational jobs to `FAILED`, appends a `job_state_transitions` row, logs `STALE_JOB_RECOVERED` in `audit_trail`, and emits a deduplicated warning notification.
+- **Acquisition task history:** `OmegaTaskHistoryRecoveryWorker` is enqueued uniquely when the Android workstation starts. It reconciles unfinished Room task-history rows against WorkManager's persisted state; the acquisition worker also performs reconciliation before each run.
+- **Authoritative states:** `ENQUEUED`, `RUNNING`, and `BLOCKED` remain pending with their corresponding status. `SUCCEEDED`, `FAILED`, and `CANCELLED` close the matching unfinished row. Retry attempts reuse the same history row and preserve its original `scheduled_at_ms`.
+- **Legacy duplicate rows:** When multiple unfinished Room rows point to one WorkManager request, the newest row is retained and older duplicates are closed as `CANCELLED` with an explicit superseded-row explanation.
+- **Missing WorkManager records:** A missing/pruned WorkInfo record is not treated as proof of failure. The unfinished Room row is preserved for manual inspection; no age-only failure inference is made.
+- **Retry exhaustion:** `OmegaConnectionCheckWorker`, `OperationalTaskWorker`, and `PatternAnalysisWorker` enforce bounded retries (`MAX_RETRIES = 3` on pattern analysis, `retryLimit.coerceIn(0, 5)` on acquisition/operational tasks) and honor `isStopped` / `CancellationException`.
+- **Atomic acquisition persistence:** Worker and synchronous acquisition paths wrap Phase 3 event processing, connection history, platform status, diagnostics, session counters, and local activity/task records in a Room transaction. Remote audit callbacks execute after the local transaction commits.
 - **Duplicate prevention:** Unique WorkManager work names with `ExistingWorkPolicy.KEEP` (one-time) / `ExistingPeriodicWorkPolicy.UPDATE` (periodic) and `inFlightPlatforms` concurrency guard in `AuthorizedApiConnector`.
 
 ---
