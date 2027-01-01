@@ -231,7 +231,7 @@ class OmegaWorkManagerTest {
         val originalStatus = platform.connectionStatus
         val originalLastAttempt = platform.lastAttemptedObservationMs
         val payload = """{"events":[{"eventId":"atomic-worker-1","homeTeam":"City Blue","awayTeam":"United Red","homeScore":2,"awayScore":1}]}"""
-        val response = "HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: ${payload.length}\\r\\n\\r\\n$payload"
+        val response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${payload.length}\r\n\r\n$payload"
 
         OmegaConnectionCheckWorker.connectorTesterOverride = PlatformConnectorTester(
             client = OkHttpClient.Builder()
