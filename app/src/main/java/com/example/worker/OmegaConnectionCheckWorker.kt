@@ -3,6 +3,7 @@ package com.example.worker
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import androidx.work.WorkManager
 import com.example.data.local.AcquisitionTaskHistoryEntity
 import com.example.data.local.ConnectionTestHistoryEntity
 import com.example.data.local.OmegaDatabase
@@ -25,6 +26,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 class OmegaConnectionCheckWorker(
     appContext: Context,
@@ -44,6 +47,9 @@ class OmegaConnectionCheckWorker(
         val db = OmegaDatabase.getInstance(applicationContext)
         val platform = db.platformDao().getById(platformId) ?: return Result.failure()
         val now = System.currentTimeMillis()
+
+        // Repair unfinished task rows using WorkManager's persisted state.
+        reconcilePendingAcquisitionTasks(db, WorkManager.getInstance(applicationContext), now)
 
         // Reuse the pending task row across retries. A later periodic execution
         // receives a new row once its previous execution has a completion time.
@@ -501,3 +507,39 @@ class OmegaConnectionCheckWorker(
         internal var connectorTesterOverride: PlatformConnectorTester? = null
     }
 }
+
+/**
+ * Repairs unfinished Room rows using WorkManager's persisted state.
+ * Missing WorkInfo is deliberately left untouched: WorkManager may have pruned
+ * it, and absence alone is not proof that the work failed or was cancelled.
+ */
+internal suspend fun reconcilePendingAcquisitionTasks(
+    db: OmegaDatabase,
+    workManager: WorkManager,
+    nowMs: Long
+) = withContext(Dispatchers.IO) {
+    val dao = db.acquisitionTaskHistoryDao()
+    val pending = dao.getAllPending()
+    for (task in pending) {
+        val workUuid = runCatching { UUID.fromString(task.workRequestId) }.getOrNull() ?: continue
+        val info = runCatching { workManager.getWorkInfoById(workUuid).get() }.getOrNull() ?: continue
+        val terminal = when (info.state) {
+            androidx.work.WorkInfo.State.SUCCEEDED ->
+                Triple(AcquisitionTaskStatus.SUCCEEDED.name, "Recovered: WorkManager reports successful completion.", null)
+            androidx.work.WorkInfo.State.FAILED ->
+                Triple(AcquisitionTaskStatus.FAILED.name, "Recovered: WorkManager reports failed execution.", "Worker terminated before task history was finalized.")
+            androidx.work.WorkInfo.State.CANCELLED ->
+                Triple(AcquisitionTaskStatus.CANCELLED.name, "Recovered: WorkManager reports cancelled execution.", null)
+            else -> null
+        } ?: continue
+
+        dao.completePendingTask(
+            taskId = task.taskId,
+            status = terminal.first,
+            summary = terminal.second,
+            errorMessage = terminal.third,
+            completedAtMs = nowMs
+        )
+    }
+}
+
