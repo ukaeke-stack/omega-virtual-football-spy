@@ -17,6 +17,7 @@ import com.example.data.model.ObservationSessionStatus
 import com.example.data.model.PlatformConnectionStatus
 import com.example.data.model.VirtualCategory
 import com.example.data.phase3.EventProcessingPipeline
+import com.example.data.phase3.InactiveObservationSessionException
 import com.example.data.remote.AcquisitionCheckResult
 import com.example.data.remote.PlatformConnectorTester
 import com.example.data.security.OmegaCredentialVault
@@ -165,18 +166,38 @@ class OmegaConnectionCheckWorker(
             }
         }
 
-        persistCheckOutcome(
-            db = db,
-            platformId = platformId,
-            config = config,
-            outcome = outcome,
-            verifyData = effectiveVerifyData,
-            sessionId = sessionId,
-            triggerType = triggerType,
-            uniqueWorkName = uniqueWorkName,
-            workId = id.toString(),
-            attemptNumber = runAttemptCount + 1
-        )
+        try {
+            persistCheckOutcome(
+                db = db,
+                platformId = platformId,
+                config = config,
+                outcome = outcome,
+                verifyData = effectiveVerifyData,
+                sessionId = sessionId,
+                triggerType = triggerType,
+                uniqueWorkName = uniqueWorkName,
+                workId = id.toString(),
+                attemptNumber = runAttemptCount + 1
+            )
+        } catch (inactive: InactiveObservationSessionException) {
+            db.acquisitionTaskHistoryDao().upsert(
+                AcquisitionTaskHistoryEntity(
+                    taskId = "task-${UUID.randomUUID().toString().take(10)}",
+                    workRequestId = id.toString(),
+                    uniqueWorkName = uniqueWorkName,
+                    platformId = platformId,
+                    sessionId = sessionId,
+                    triggerType = triggerType,
+                    taskStatus = AcquisitionTaskStatus.CANCELLED.name,
+                    attemptCount = runAttemptCount + 1,
+                    executionSummary = "Discarded ${platform.name} response: ${inactive.message}",
+                    errorMessage = inactive.message,
+                    scheduledAtMs = now,
+                    completedAtMs = System.currentTimeMillis()
+                )
+            )
+            return Result.success()
+        }
 
         val isTransient = outcome.resultingStatus == PlatformConnectionStatus.TEMPORARILY_UNAVAILABLE ||
             (outcome.resultingStatus == PlatformConnectionStatus.ERROR &&
