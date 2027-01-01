@@ -49,10 +49,34 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Run unit and Robolectric tests
-        run: ./gradlew --no-daemon :app:testDebugUnitTest --console=plain
+        shell: bash
+        run: |
+          for attempt in 1 2 3 4; do
+            if ./gradlew --no-daemon --no-configuration-cache :app:testDebugUnitTest --console=plain; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 4 ]; then
+              echo "Unit/Robolectric tests failed after four attempts."
+              exit 1
+            fi
+            echo "Gradle test attempt $attempt failed; retrying after transient repository/network errors."
+            sleep $((attempt * 20))
+          done
 
       - name: Run Android lint
-        run: ./gradlew --no-daemon :app:lintDebug --console=plain
+        shell: bash
+        run: |
+          for attempt in 1 2 3 4; do
+            if ./gradlew --no-daemon --no-configuration-cache :app:lintDebug --console=plain; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 4 ]; then
+              echo "Android lint failed after four attempts."
+              exit 1
+            fi
+            echo "Gradle lint attempt $attempt failed; retrying after transient repository/network errors."
+            sleep $((attempt * 20))
+          done
 
       - name: Generate ephemeral CI debug keystore
         run: |
@@ -65,7 +89,7 @@ jobs:
             -keyalg RSA -keysize 2048 -validity 10000
 
       - name: Assemble debug APK
-        run: ./gradlew --no-daemon :app:assembleDebug --console=plain
+        run: ./gradlew --no-daemon --no-configuration-cache :app:assembleDebug --console=plain
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
