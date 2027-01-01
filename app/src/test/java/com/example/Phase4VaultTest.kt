@@ -92,7 +92,7 @@ class Phase4VaultTest {
             assertEquals(0, observations[0].homeScore)
             assertEquals(1, observations[1].homeScore)
             assertEquals("https://api.example.com/v2", observations[1].sourceReference)
-            assertTrue("Latest observation must retain its own raw payload", observations[1].rawPayload.contains("\\"homeScore\\":1"))
+            assertTrue("Latest observation must retain its own raw payload", observations[1].rawPayload.contains("\"homeScore\":1"))
             assertTrue("Latest observation must retain its own payload hash", observations[1].payloadSha256 != observations[0].payloadSha256)
             assertTrue(observations[1].observedAtMs >= observations[0].observedAtMs)
         } finally {
