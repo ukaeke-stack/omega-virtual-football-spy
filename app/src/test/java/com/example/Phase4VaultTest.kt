@@ -81,7 +81,7 @@ class Phase4VaultTest {
                   ]
                 }
             """.trimIndent()
-            pipeline.processAcquiredPayload("sportybet", "AUTHORIZED_API", payload2, "https://api.example.com", VirtualCategory.SCHEDULED_VIRTUAL.id)
+            pipeline.processAcquiredPayload("sportybet", "AUTHORIZED_API", payload2, "https://api.example.com/v2", VirtualCategory.SCHEDULED_VIRTUAL.id)
 
             val updatedHist = db.historicalEventRecordDao().observeRecent(10).first().single()
             assertEquals(2, updatedHist.observationCount)
@@ -91,6 +91,9 @@ class Phase4VaultTest {
             assertEquals(2, observations.size)
             assertEquals(0, observations[0].homeScore)
             assertEquals(1, observations[1].homeScore)
+            assertEquals("https://api.example.com/v2", observations[1].sourceReference)
+            assertTrue("Latest observation must retain its own raw payload", observations[1].rawPayload.contains("\\"homeScore\\":1"))
+            assertTrue("Latest observation must retain its own payload hash", observations[1].payloadSha256 != observations[0].payloadSha256)
             assertTrue(observations[1].observedAtMs >= observations[0].observedAtMs)
         } finally {
             db.close()
