@@ -84,6 +84,7 @@ class OmegaWorkManagerTest {
         val retryRow = dao.getPendingForWorkRequest(workId)
         assertEquals(first.taskId, retryRow?.taskId)
         assertEquals(1, retryRow?.attemptCount)
+        assertEquals(100L, retryRow?.scheduledAtMs, "Retry must preserve the original scheduling timestamp.")
         assertEquals(1, dao.getForWorkRequest(workId).size)
 
         dao.upsert(
