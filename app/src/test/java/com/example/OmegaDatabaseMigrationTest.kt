@@ -308,12 +308,12 @@ class OmegaDatabaseMigrationTest {
         val cancelledIds = mutableListOf<String>()
 
         val fakeScheduler = object : AcquisitionScheduler {
-            override fun schedulePeriodicPlatformCheck(platformId: String, intervalMinutes: Int, sessionId: String?, verifyData: Boolean): String {
+            override suspend fun schedulePeriodicPlatformCheck(platformId: String, intervalMinutes: Int, sessionId: String?, verifyData: Boolean): String {
                 scheduledIds.add("P:$platformId")
                 return "work-periodic-$platformId"
             }
 
-            override fun enqueueImmediatePlatformCheck(platformId: String, sessionId: String?, verifyData: Boolean): String {
+            override suspend fun enqueueImmediatePlatformCheck(platformId: String, sessionId: String?, verifyData: Boolean): String {
                 scheduledIds.add("O:$platformId")
                 return "work-once-$platformId"
             }
