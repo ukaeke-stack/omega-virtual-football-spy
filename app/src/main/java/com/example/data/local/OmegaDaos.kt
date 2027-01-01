@@ -221,6 +221,14 @@ interface AcquisitionTaskHistoryDao {
     @Query("SELECT * FROM acquisition_task_history WHERE platform_id = :platformId ORDER BY scheduled_at_ms DESC LIMIT :limit")
     suspend fun getRecentForPlatform(platformId: String, limit: Int = 25): List<AcquisitionTaskHistoryEntity>
 
+    // Reuse an unfinished row for WorkManager retries; completed periodic runs
+    // get a new row even when WorkManager reuses the periodic request ID.
+    @Query("SELECT * FROM acquisition_task_history WHERE work_request_id = :workRequestId AND completed_at_ms IS NULL ORDER BY scheduled_at_ms DESC LIMIT 1")
+    suspend fun getPendingForWorkRequest(workRequestId: String): AcquisitionTaskHistoryEntity?
+
+    @Query("SELECT * FROM acquisition_task_history WHERE work_request_id = :workRequestId ORDER BY scheduled_at_ms DESC")
+    suspend fun getForWorkRequest(workRequestId: String): List<AcquisitionTaskHistoryEntity>
+
     @Upsert
     suspend fun upsert(task: AcquisitionTaskHistoryEntity)
 }
