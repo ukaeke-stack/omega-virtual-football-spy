@@ -104,11 +104,14 @@ class OmegaAcquisitionCoordinator(
         val now = System.currentTimeMillis()
         val method = IntegrationMethod.fromRaw(config.integrationMethod.ifBlank { platform.integrationType })
 
-        // The synchronous/manual check path must enforce the same verification
-        // boundary as the background worker: source extraction alone is not
-        // sufficient to publish DATA_VERIFIED.
+        // The synchronous/manual path uses one local transaction for Phase 3,
+        // connection history, platform status, diagnostics and activity records.
+        // Remote audit callbacks run only after the local transaction commits.
         var persistedOutcome = outcome
         var pipelineSummary = ""
+        var finalPlatform = platform
+        try {
+            localDb.withTransaction {
         if (verifyData && outcome.resultingStatus == PlatformConnectionStatus.DATA_VERIFIED) {
             if (outcome.rawPayload.isNullOrBlank()) {
                 persistedOutcome = outcome.copy(
@@ -119,28 +122,15 @@ class OmegaAcquisitionCoordinator(
                     failureReason = "Verified extraction returned an empty payload."
                 )
             } else {
-                val proc = try {
-                    eventPipeline.processAcquiredPayload(
-                        platformId = platformId,
-                        acquisitionMethod = method.id,
-                        rawPayload = outcome.rawPayload,
-                        sourceReference = outcome.sourceReference ?: config.apiEndpointUrl.ifBlank { config.websiteUrl },
-                        defaultCategoryId = activeSession?.categoryId ?: VirtualCategory.SCHEDULED_VIRTUAL.id,
-                        observedAtMs = now,
-                        sessionId = activeSession?.sessionId
-                    )
-                } catch (inactive: com.example.data.phase3.InactiveObservationSessionException) {
-                    // The session changed while the connector was in flight. Restore
-                    // the prior platform status and discard this response.
-                    val discardedAt = System.currentTimeMillis()
-                    localDb.platformDao().upsert(
-                        platform.copy(
-                            lastAttemptedObservationMs = discardedAt,
-                            updatedAtMs = discardedAt
-                        )
-                    )
-                    return Result.failure(inactive)
-                }
+                val proc = eventPipeline.processAcquiredPayload(
+                    platformId = platformId,
+                    acquisitionMethod = method.id,
+                    rawPayload = outcome.rawPayload,
+                    sourceReference = outcome.sourceReference ?: config.apiEndpointUrl.ifBlank { config.websiteUrl },
+                    defaultCategoryId = activeSession?.categoryId ?: VirtualCategory.SCHEDULED_VIRTUAL.id,
+                    observedAtMs = now,
+                    sessionId = activeSession?.sessionId
+                )
                 pipelineSummary = " | Phase 3 normalized ${proc.recordsNormalized}/${proc.recordsReceived} (${proc.recordsVerified} verified, ${proc.recordsPartiallyVerified} partial, ${proc.recordsDuplicated} dup, ${proc.recordsRejected} rejected)"
                 val acceptedEventCount = proc.recordsVerified +
                     proc.recordsPartiallyVerified + proc.recordsDuplicated
@@ -222,7 +212,7 @@ class OmegaAcquisitionCoordinator(
         )
         localDb.platformDao().upsert(updated)
 
-        val finalPlatform = localDb.platformDao().getById(platformId) ?: updated
+        finalPlatform = localDb.platformDao().getById(platformId) ?: updated
 
         localDb.sourceDiagnosticDao().insert(
             SourceDiagnosticEntity(
@@ -272,6 +262,19 @@ class OmegaAcquisitionCoordinator(
                     createdAtMs = now
                 )
             )
+        }
+            }
+        } catch (inactive: com.example.data.phase3.InactiveObservationSessionException) {
+            // The pipeline transaction rolled back. Restore the pre-request
+            // platform status and do not publish a successful connection result.
+            val discardedAt = System.currentTimeMillis()
+            localDb.platformDao().upsert(
+                platform.copy(
+                    lastAttemptedObservationMs = discardedAt,
+                    updatedAtMs = discardedAt
+                )
+            )
+            return Result.failure(inactive)
         }
 
         auditCallback(
