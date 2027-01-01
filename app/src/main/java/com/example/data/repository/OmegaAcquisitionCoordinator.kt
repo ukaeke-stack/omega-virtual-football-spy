@@ -112,157 +112,157 @@ class OmegaAcquisitionCoordinator(
         var finalPlatform = platform
         try {
             localDb.withTransaction {
-        if (verifyData && outcome.resultingStatus == PlatformConnectionStatus.DATA_VERIFIED) {
-            if (outcome.rawPayload.isNullOrBlank()) {
-                persistedOutcome = outcome.copy(
-                    resultingStatus = PlatformConnectionStatus.HTTP_REACHABLE,
-                    relevantDataRetrieved = false,
-                    validationPassed = false,
-                    message = "${outcome.message} Extracted payload was empty; data was not accepted.",
-                    failureReason = "Verified extraction returned an empty payload."
-                )
-            } else {
-                val proc = eventPipeline.processAcquiredPayload(
-                    platformId = platformId,
-                    acquisitionMethod = method.id,
-                    rawPayload = outcome.rawPayload,
-                    sourceReference = outcome.sourceReference ?: config.apiEndpointUrl.ifBlank { config.websiteUrl },
-                    defaultCategoryId = activeSession?.categoryId ?: VirtualCategory.SCHEDULED_VIRTUAL.id,
-                    observedAtMs = now,
-                    sessionId = activeSession?.sessionId
-                )
-                pipelineSummary = " | Phase 3 normalized ${proc.recordsNormalized}/${proc.recordsReceived} (${proc.recordsVerified} verified, ${proc.recordsPartiallyVerified} partial, ${proc.recordsDuplicated} dup, ${proc.recordsRejected} rejected)"
-                val acceptedEventCount = proc.recordsVerified +
-                    proc.recordsPartiallyVerified + proc.recordsDuplicated
-                if (acceptedEventCount == 0) {
+            if (verifyData && outcome.resultingStatus == PlatformConnectionStatus.DATA_VERIFIED) {
+                if (outcome.rawPayload.isNullOrBlank()) {
                     persistedOutcome = outcome.copy(
                         resultingStatus = PlatformConnectionStatus.HTTP_REACHABLE,
                         relevantDataRetrieved = false,
                         validationPassed = false,
-                        message = "${outcome.message} No event passed Phase 3 verification; source data remains unverified.",
-                        failureReason = proc.errorSummary ?: "No events passed Phase 3 verification."
+                        message = "${outcome.message} Extracted payload was empty; data was not accepted.",
+                        failureReason = "Verified extraction returned an empty payload."
                     )
+                } else {
+                    val proc = eventPipeline.processAcquiredPayload(
+                        platformId = platformId,
+                        acquisitionMethod = method.id,
+                        rawPayload = outcome.rawPayload,
+                        sourceReference = outcome.sourceReference ?: config.apiEndpointUrl.ifBlank { config.websiteUrl },
+                        defaultCategoryId = activeSession?.categoryId ?: VirtualCategory.SCHEDULED_VIRTUAL.id,
+                        observedAtMs = now,
+                        sessionId = activeSession?.sessionId
+                    )
+                    pipelineSummary = " | Phase 3 normalized ${proc.recordsNormalized}/${proc.recordsReceived} (${proc.recordsVerified} verified, ${proc.recordsPartiallyVerified} partial, ${proc.recordsDuplicated} dup, ${proc.recordsRejected} rejected)"
+                    val acceptedEventCount = proc.recordsVerified +
+                        proc.recordsPartiallyVerified + proc.recordsDuplicated
+                    if (acceptedEventCount == 0) {
+                        persistedOutcome = outcome.copy(
+                            resultingStatus = PlatformConnectionStatus.HTTP_REACHABLE,
+                            relevantDataRetrieved = false,
+                            validationPassed = false,
+                            message = "${outcome.message} No event passed Phase 3 verification; source data remains unverified.",
+                            failureReason = proc.errorSummary ?: "No events passed Phase 3 verification."
+                        )
+                    }
                 }
             }
-        }
-        val isDataVerified = persistedOutcome.resultingStatus == PlatformConnectionStatus.DATA_VERIFIED
-        val isReachable = persistedOutcome.websiteReachable || persistedOutcome.endpointReachable
+            val isDataVerified = persistedOutcome.resultingStatus == PlatformConnectionStatus.DATA_VERIFIED
+            val isReachable = persistedOutcome.websiteReachable || persistedOutcome.endpointReachable
 
-        localDb.connectionTestHistoryDao().insert(
-            ConnectionTestHistoryEntity(
-                testId = "test-${UUID.randomUUID().toString().take(10)}",
-                platformId = platformId,
-                testedMethod = method.id,
-                resultingStatus = persistedOutcome.resultingStatus.name,
-                websiteReachable = persistedOutcome.websiteReachable,
-                endpointReachable = persistedOutcome.endpointReachable,
-                authSucceeded = persistedOutcome.authSucceeded,
-                relevantDataRetrieved = persistedOutcome.relevantDataRetrieved,
-                validationPassed = persistedOutcome.validationPassed,
-                httpCode = persistedOutcome.httpCode,
-                latencyMs = persistedOutcome.latencyMs,
-                contentHash = persistedOutcome.contentHash,
-                extractedSampleCount = persistedOutcome.extractedItemCount,
-                summaryMessage = persistedOutcome.message,
-                failureReason = persistedOutcome.failureReason,
-                testedAtMs = now
+            localDb.connectionTestHistoryDao().insert(
+                ConnectionTestHistoryEntity(
+                    testId = "test-${UUID.randomUUID().toString().take(10)}",
+                    platformId = platformId,
+                    testedMethod = method.id,
+                    resultingStatus = persistedOutcome.resultingStatus.name,
+                    websiteReachable = persistedOutcome.websiteReachable,
+                    endpointReachable = persistedOutcome.endpointReachable,
+                    authSucceeded = persistedOutcome.authSucceeded,
+                    relevantDataRetrieved = persistedOutcome.relevantDataRetrieved,
+                    validationPassed = persistedOutcome.validationPassed,
+                    httpCode = persistedOutcome.httpCode,
+                    latencyMs = persistedOutcome.latencyMs,
+                    contentHash = persistedOutcome.contentHash,
+                    extractedSampleCount = persistedOutcome.extractedItemCount,
+                    summaryMessage = persistedOutcome.message,
+                    failureReason = persistedOutcome.failureReason,
+                    testedAtMs = now
+                )
             )
-        )
 
-        val recentTests = localDb.connectionTestHistoryDao().getRecentForPlatform(platformId, 10)
-        val reliability = if (recentTests.isEmpty()) 0 else {
-            val sum = recentTests.sumOf { t ->
-                when (PlatformConnectionStatus.fromRaw(t.resultingStatus)) {
-                    PlatformConnectionStatus.DATA_VERIFIED -> 100
-                    PlatformConnectionStatus.HTTP_REACHABLE -> 45
-                    PlatformConnectionStatus.TEMPORARILY_UNAVAILABLE -> 25
-                    else -> 0
+            val recentTests = localDb.connectionTestHistoryDao().getRecentForPlatform(platformId, 10)
+            val reliability = if (recentTests.isEmpty()) 0 else {
+                val sum = recentTests.sumOf { t ->
+                    when (PlatformConnectionStatus.fromRaw(t.resultingStatus)) {
+                        PlatformConnectionStatus.DATA_VERIFIED -> 100
+                        PlatformConnectionStatus.HTTP_REACHABLE -> 45
+                        PlatformConnectionStatus.TEMPORARILY_UNAVAILABLE -> 25
+                        else -> 0
+                    }
                 }
+                (sum / recentTests.size).coerceIn(0, 100)
             }
-            (sum / recentTests.size).coerceIn(0, 100)
-        }
 
-        val updatedErrorHistory = if (!isDataVerified) {
-            val entry = "[${formatTime(now)}] ${persistedOutcome.resultingStatus.label}: ${persistedOutcome.message}"
-            if (platform.errorHistory.isBlank()) entry else "$entry\n${platform.errorHistory}".take(2000)
-        } else {
-            platform.errorHistory
-        }
+            val updatedErrorHistory = if (!isDataVerified) {
+                val entry = "[${formatTime(now)}] ${persistedOutcome.resultingStatus.label}: ${persistedOutcome.message}"
+                if (platform.errorHistory.isBlank()) entry else "$entry\n${platform.errorHistory}".take(2000)
+            } else {
+                platform.errorHistory
+            }
 
-        val updatedAvailability = when {
-            isDataVerified -> "VERIFIED_DATA_FEED"
-            persistedOutcome.resultingStatus == PlatformConnectionStatus.HTTP_REACHABLE -> "HTTP_REACHABLE_DATA_UNVERIFIED"
-            persistedOutcome.resultingStatus == PlatformConnectionStatus.AUTHENTICATION_REQUIRED -> "AUTH_REQUIRED"
-            persistedOutcome.resultingStatus == PlatformConnectionStatus.ACCESS_RESTRICTED -> "ACCESS_RESTRICTED"
-            method == IntegrationMethod.MANUAL_IMPORT && platform.lastSuccessfulObservationMs == null -> "MANUAL_IMPORT_READY"
-            else -> "UNAVAILABLE_OR_ERROR"
-        }
+            val updatedAvailability = when {
+                isDataVerified -> "VERIFIED_DATA_FEED"
+                persistedOutcome.resultingStatus == PlatformConnectionStatus.HTTP_REACHABLE -> "HTTP_REACHABLE_DATA_UNVERIFIED"
+                persistedOutcome.resultingStatus == PlatformConnectionStatus.AUTHENTICATION_REQUIRED -> "AUTH_REQUIRED"
+                persistedOutcome.resultingStatus == PlatformConnectionStatus.ACCESS_RESTRICTED -> "ACCESS_RESTRICTED"
+                method == IntegrationMethod.MANUAL_IMPORT && platform.lastSuccessfulObservationMs == null -> "MANUAL_IMPORT_READY"
+                else -> "UNAVAILABLE_OR_ERROR"
+            }
 
-        val updated = platform.copy(
-            connectionStatus = persistedOutcome.resultingStatus.name,
-            lastReachabilityCheckMs = if (isReachable) now else platform.lastReachabilityCheckMs,
-            lastAttemptedObservationMs = now,
-            lastSuccessfulObservationMs = if (isDataVerified) now else platform.lastSuccessfulObservationMs,
-            latestError = if (isDataVerified) null else persistedOutcome.failureReason ?: persistedOutcome.message.take(240),
-            errorHistory = updatedErrorHistory,
-            dataAvailability = updatedAvailability,
-            dataQualityScore = if (persistedOutcome.validationPassed) 100 else if (isReachable) 35 else 0,
-            reliabilityScore = reliability,
-            updatedAtMs = now
-        )
-        localDb.platformDao().upsert(updated)
-
-        finalPlatform = localDb.platformDao().getById(platformId) ?: updated
-
-        localDb.sourceDiagnosticDao().insert(
-            SourceDiagnosticEntity(
-                diagnosticId = "diag-${UUID.randomUUID().toString().take(10)}",
-                platformId = platformId,
-                diagnosticType = if (verifyData) "DATA_INTEGRATION_TEST" else "REACHABILITY_PROBE",
-                severity = when {
-                    isDataVerified -> ActivitySeverity.SUCCESS.name
-                    isReachable -> ActivitySeverity.INFO.name
-                    else -> ActivitySeverity.WARNING.name
-                },
-                httpCode = persistedOutcome.httpCode,
-                latencyMs = persistedOutcome.latencyMs,
-                payloadFingerprint = persistedOutcome.contentHash,
-                message = persistedOutcome.message + pipelineSummary,
-                createdAtMs = now
+            val updated = platform.copy(
+                connectionStatus = persistedOutcome.resultingStatus.name,
+                lastReachabilityCheckMs = if (isReachable) now else platform.lastReachabilityCheckMs,
+                lastAttemptedObservationMs = now,
+                lastSuccessfulObservationMs = if (isDataVerified) now else platform.lastSuccessfulObservationMs,
+                latestError = if (isDataVerified) null else persistedOutcome.failureReason ?: persistedOutcome.message.take(240),
+                errorHistory = updatedErrorHistory,
+                dataAvailability = updatedAvailability,
+                dataQualityScore = if (persistedOutcome.validationPassed) 100 else if (isReachable) 35 else 0,
+                reliabilityScore = reliability,
+                updatedAtMs = now
             )
-        )
+            localDb.platformDao().upsert(updated)
 
-        localDb.systemActivityDao().insert(
-            SystemActivityEntity(
-                activityId = "act-${UUID.randomUUID().toString().take(8)}",
-                activityType = if (verifyData) "DATA_INTEGRATION_TESTED" else "REACHABILITY_TESTED",
-                platformId = finalPlatform.platformId,
-                summary = "${finalPlatform.name}: ${persistedOutcome.message}$pipelineSummary",
-                severity = when {
-                    isDataVerified -> ActivitySeverity.SUCCESS.name
-                    isReachable -> ActivitySeverity.INFO.name
-                    else -> ActivitySeverity.WARNING.name
-                },
-                createdAtMs = now
-            )
-        )
+            finalPlatform = localDb.platformDao().getById(platformId) ?: updated
 
-        if (!isDataVerified) {
-            localDb.systemNotificationDao().insert(
-                SystemNotificationEntity(
-                    notificationId = "notif-${UUID.randomUUID().toString().take(8)}",
-                    title = if (isReachable) "${finalPlatform.name} HTTP Reachable (Data Unverified)" else "${finalPlatform.name} Connection Alert",
-                    message = persistedOutcome.message,
+            localDb.sourceDiagnosticDao().insert(
+                SourceDiagnosticEntity(
+                    diagnosticId = "diag-${UUID.randomUUID().toString().take(10)}",
+                    platformId = platformId,
+                    diagnosticType = if (verifyData) "DATA_INTEGRATION_TEST" else "REACHABILITY_PROBE",
                     severity = when {
-                        persistedOutcome.resultingStatus == PlatformConnectionStatus.ERROR -> "ERROR"
-                        isReachable -> "INFO"
-                        else -> "WARNING"
+                        isDataVerified -> ActivitySeverity.SUCCESS.name
+                        isReachable -> ActivitySeverity.INFO.name
+                        else -> ActivitySeverity.WARNING.name
                     },
-                    category = "CONNECTION",
+                    httpCode = persistedOutcome.httpCode,
+                    latencyMs = persistedOutcome.latencyMs,
+                    payloadFingerprint = persistedOutcome.contentHash,
+                    message = persistedOutcome.message + pipelineSummary,
                     createdAtMs = now
                 )
             )
-        }
+
+            localDb.systemActivityDao().insert(
+                SystemActivityEntity(
+                    activityId = "act-${UUID.randomUUID().toString().take(8)}",
+                    activityType = if (verifyData) "DATA_INTEGRATION_TESTED" else "REACHABILITY_TESTED",
+                    platformId = finalPlatform.platformId,
+                    summary = "${finalPlatform.name}: ${persistedOutcome.message}$pipelineSummary",
+                    severity = when {
+                        isDataVerified -> ActivitySeverity.SUCCESS.name
+                        isReachable -> ActivitySeverity.INFO.name
+                        else -> ActivitySeverity.WARNING.name
+                    },
+                    createdAtMs = now
+                )
+            )
+
+            if (!isDataVerified) {
+                localDb.systemNotificationDao().insert(
+                    SystemNotificationEntity(
+                        notificationId = "notif-${UUID.randomUUID().toString().take(8)}",
+                        title = if (isReachable) "${finalPlatform.name} HTTP Reachable (Data Unverified)" else "${finalPlatform.name} Connection Alert",
+                        message = persistedOutcome.message,
+                        severity = when {
+                            persistedOutcome.resultingStatus == PlatformConnectionStatus.ERROR -> "ERROR"
+                            isReachable -> "INFO"
+                            else -> "WARNING"
+                        },
+                        category = "CONNECTION",
+                        createdAtMs = now
+                    )
+                )
+            }
             }
         } catch (inactive: com.example.data.phase3.InactiveObservationSessionException) {
             // The pipeline transaction rolled back. Restore the pre-request
