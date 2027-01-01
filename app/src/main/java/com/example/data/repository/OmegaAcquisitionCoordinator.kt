@@ -68,6 +68,16 @@ class OmegaAcquisitionCoordinator(
             apiEndpointUrl = platform.endpointUrl
         )
 
+        // Bind this acquisition to the session that existed when the check began.
+        // Looking up the session after the network request could incorrectly attach
+        // an older response to a session started while the request was in flight.
+        val activeSession = localDb.observationSessionDao().getOpenSessionForPlatform(platformId)
+        if (verifyData && activeSession?.sessionStatus == ObservationSessionStatus.PAUSED.name) {
+            return Result.failure(
+                IllegalStateException("Observation is paused for ${platform.name}; resume the session before retrieving event data.")
+            )
+        }
+
         val attemptMs = System.currentTimeMillis()
         localDb.platformDao().upsert(
             platform.copy(
@@ -92,7 +102,6 @@ class OmegaAcquisitionCoordinator(
 
         val now = System.currentTimeMillis()
         val method = IntegrationMethod.fromRaw(config.integrationMethod.ifBlank { platform.integrationType })
-        val activeSession = localDb.observationSessionDao().getOpenSessionForPlatform(platformId)
 
         // The synchronous/manual check path must enforce the same verification
         // boundary as the background worker: source extraction alone is not
@@ -109,15 +118,28 @@ class OmegaAcquisitionCoordinator(
                     failureReason = "Verified extraction returned an empty payload."
                 )
             } else {
-                val proc = eventPipeline.processAcquiredPayload(
-                    platformId = platformId,
-                    acquisitionMethod = method.id,
-                    rawPayload = outcome.rawPayload,
-                    sourceReference = outcome.sourceReference ?: config.apiEndpointUrl.ifBlank { config.websiteUrl },
-                    defaultCategoryId = activeSession?.categoryId ?: VirtualCategory.SCHEDULED_VIRTUAL.id,
-                    observedAtMs = now,
-                    sessionId = activeSession?.sessionId
-                )
+                val proc = try {
+                    eventPipeline.processAcquiredPayload(
+                        platformId = platformId,
+                        acquisitionMethod = method.id,
+                        rawPayload = outcome.rawPayload,
+                        sourceReference = outcome.sourceReference ?: config.apiEndpointUrl.ifBlank { config.websiteUrl },
+                        defaultCategoryId = activeSession?.categoryId ?: VirtualCategory.SCHEDULED_VIRTUAL.id,
+                        observedAtMs = now,
+                        sessionId = activeSession?.sessionId
+                    )
+                } catch (inactive: com.example.data.phase3.InactiveObservationSessionException) {
+                    // The session changed while the connector was in flight. Restore
+                    // the prior platform status and discard this response.
+                    val discardedAt = System.currentTimeMillis()
+                    localDb.platformDao().upsert(
+                        platform.copy(
+                            lastAttemptedObservationMs = discardedAt,
+                            updatedAtMs = discardedAt
+                        )
+                    )
+                    return Result.failure(inactive)
+                }
                 pipelineSummary = " | Phase 3 normalized ${proc.recordsNormalized}/${proc.recordsReceived} (${proc.recordsVerified} verified, ${proc.recordsPartiallyVerified} partial, ${proc.recordsDuplicated} dup, ${proc.recordsRejected} rejected)"
                 val acceptedEventCount = proc.recordsVerified +
                     proc.recordsPartiallyVerified + proc.recordsDuplicated
