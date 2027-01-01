@@ -202,6 +202,14 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
                                     eventStatusRaw = candidate.eventStatusRaw ?: existing.eventStatusRaw,
                                     eventStatusNormalized = candidate.eventStatusNormalized.name,
                                     normalizedPayload = candidate.normalizedPayloadJson,
+                                    // The current normalized row must describe the latest source
+                                    // observation. HistoricalVault archives this entity immediately
+                                    // below, so retaining the previous raw payload/reference here
+                                    // would create a false provenance record for the new observation.
+                                    rawPayload = candidate.rawPayload,
+                                    rawPayloadSha256 = candidate.rawPayloadSha256,
+                                    sourceReference = candidate.sourceReference,
+                                    acquisitionMethod = candidate.acquisitionMethod,
                                     normalizedEventChecksum = candidate.normalizedEventChecksum,
                                     verificationStatus = nextStatus,
                                     duplicateStatus = DuplicateType.REPEATED_OBSERVATION.name,
