@@ -225,6 +225,105 @@ class OmegaWorkManagerTest {
     }
 
     @Test
+    fun `worker rolls back event and status writes when post-acquisition audit persistence fails`() = runBlocking {
+        val db = OmegaDatabase.getInstance(context)
+        val platform = db.platformDao().getById("sportybet")!!
+        val originalStatus = platform.connectionStatus
+        val originalLastAttempt = platform.lastAttemptedObservationMs
+        val payload = """{"events":[{"eventId":"atomic-worker-1","homeTeam":"City Blue","awayTeam":"United Red","homeScore":2,"awayScore":1}]}"""
+        val response = "HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: ${payload.length}\\r\\n\\r\\n$payload"
+
+        OmegaConnectionCheckWorker.connectorTesterOverride = PlatformConnectorTester(
+            client = OkHttpClient.Builder()
+                .connectTimeout(2, TimeUnit.SECONDS)
+                .readTimeout(2, TimeUnit.SECONDS)
+                .build(),
+            urlValidator = SourceUrlValidator(allowLoopbackForTests = true)
+        )
+
+        try {
+            withLocalHttpServer(listOf(response)) { url ->
+                db.platformDao().upsert(
+                    platform.copy(
+                        isEnabled = true,
+                        integrationType = IntegrationMethod.AUTHORIZED_API.id,
+                        endpointUrl = url
+                    )
+                )
+                db.sourceConfigDao().upsert(
+                    SourceConfigEntity(
+                        platformId = "sportybet",
+                        integrationMethod = IntegrationMethod.AUTHORIZED_API.id,
+                        apiEndpointUrl = url,
+                        retryLimit = 0
+                    )
+                )
+                val sessionId = "sess-atomic-worker-test"
+                db.observationSessionDao().upsert(
+                    ObservationSessionEntity(
+                        sessionId = sessionId,
+                        platformId = "sportybet",
+                        categoryId = VirtualCategory.SCHEDULED_VIRTUAL.id,
+                        observationMethod = IntegrationMethod.AUTHORIZED_API.id,
+                        startedAtMs = System.currentTimeMillis(),
+                        sessionStatus = ObservationSessionStatus.ACTIVE.name,
+                        lastActivity = "Started"
+                    )
+                )
+
+                db.openHelper.writableDatabase.execSQL(
+                    "CREATE TRIGGER fail_worker_activity BEFORE INSERT ON system_activities " +
+                        "BEGIN SELECT RAISE(ABORT, 'forced worker audit persistence failure'); END"
+                )
+
+                val worker = TestListenableWorkerBuilder<OmegaConnectionCheckWorker>(context)
+                    .setInputData(
+                        workDataOf(
+                            OmegaConnectionCheckWorker.KEY_PLATFORM_ID to "sportybet",
+                            OmegaConnectionCheckWorker.KEY_SESSION_ID to sessionId,
+                            OmegaConnectionCheckWorker.KEY_TRIGGER_TYPE to "ONE_TIME",
+                            OmegaConnectionCheckWorker.KEY_VERIFY_DATA to true,
+                            OmegaConnectionCheckWorker.KEY_UNIQUE_WORK_NAME to "omega_once_atomic_test"
+                        )
+                    )
+                    .build()
+
+                var failed = false
+                try {
+                    worker.doWork()
+                } catch (expected: Exception) {
+                    failed = expected.message.orEmpty().contains("forced worker audit persistence failure") ||
+                        expected.cause?.message.orEmpty().contains("forced worker audit persistence failure")
+                }
+                assertEquals("Injected audit write failure must escape the worker.", true, failed)
+
+                val cursor = db.openHelper.readableDatabase.query(
+                    "SELECT COUNT(*) FROM connection_test_history WHERE platform_id = 'sportybet'"
+                )
+                val connectionRows = cursor.use { if (it.moveToFirst()) it.getInt(0) else -1 }
+                assertEquals("Connection history must roll back with the failed transaction.", 0, connectionRows)
+
+                val normalizedCursor = db.openHelper.readableDatabase.query(
+                    "SELECT COUNT(*) FROM normalized_events WHERE source_platform_id = 'sportybet'"
+                )
+                val normalizedRows = normalizedCursor.use { if (it.moveToFirst()) it.getInt(0) else -1 }
+                assertEquals("Phase 3 event writes must roll back with the worker outcome.", 0, normalizedRows)
+
+                val afterPlatform = db.platformDao().getById("sportybet")!!
+                assertEquals(originalStatus, afterPlatform.connectionStatus)
+                assertEquals(originalLastAttempt, afterPlatform.lastAttemptedObservationMs)
+
+                val afterSession = db.observationSessionDao().getById(sessionId)!!
+                assertEquals(0, afterSession.checksExecuted)
+                assertEquals(0, afterSession.verifiedRetrievals)
+            }
+        } finally {
+            db.openHelper.writableDatabase.execSQL("DROP TRIGGER IF EXISTS fail_worker_activity")
+            OmegaConnectionCheckWorker.connectorTesterOverride = null
+        }
+    }
+
+    @Test
     fun `worker executes authorized data check updates active session and retries transient failures`() = runBlocking {
         val db = OmegaDatabase.getInstance(context)
         val validJson = """{"events":[{"eventId":"wk-1","homeTeam":"City Blue","awayTeam":"United Red","homeScore":3,"awayScore":0}]}"""
