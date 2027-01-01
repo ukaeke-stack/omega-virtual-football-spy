@@ -611,14 +611,11 @@ class OmegaAcquisitionCoordinator(
         } catch (failure: IllegalStateException) {
             return Result.failure(failure)
         }
-        val config = localDb.sourceConfigDao().getByPlatformId(updated.platformId)
-        val platform = localDb.platformDao().getById(updated.platformId)
-        val interval = config?.checkIntervalMinutes?.coerceIn(15, 1440) ?: 30
-        if (platform?.monitoringEnabled == true) {
-            scheduler.schedulePeriodicPlatformCheck(updated.platformId, interval, sessionId, verifyData = true)
-        } else {
-            scheduler.enqueueImmediatePlatformCheck(updated.platformId, sessionId, verifyData = true)
-        }
+        // Periodic work, if this session was started periodically, remains
+        // registered while PAUSED and will resume naturally. Only request an
+        // immediate check here; do not accidentally convert one-shot sessions
+        // into periodic monitoring based on the platform's unrelated setting.
+        scheduler.enqueueImmediatePlatformCheck(updated.platformId, sessionId, verifyData = true)
         auditCallback("OBSERVATION_SESSION_RESUMED", "SESSION", sessionId, "ACTIVE", updated.lastActivity)
         return Result.success(updated)
     }
@@ -631,14 +628,14 @@ class OmegaAcquisitionCoordinator(
         if (!actorRole.canOperateObservations()) {
             return Result.failure(SecurityException("Permission denied: Analyst or Administrator role required."))
         }
-        val updated = try {
+        val transition = try {
             localDb.withTransaction {
                 val session = localDb.observationSessionDao().getById(sessionId)
                     ?: throw IllegalArgumentException("Observation session not found.")
                 if (session.sessionStatus == ObservationSessionStatus.COMPLETED.name ||
                     session.sessionStatus == ObservationSessionStatus.CANCELLED.name
                 ) {
-                    return@withTransaction session
+                    return@withTransaction session to false
                 }
                 val now = System.currentTimeMillis()
                 val finalTotal = if (session.sessionStatus == ObservationSessionStatus.ACTIVE.name) {
@@ -648,20 +645,21 @@ class OmegaAcquisitionCoordinator(
                     session.accumulatedActiveMs
                 }
                 val line = "[${formatTime(now)}] Session stopped (total active ${finalTotal / 1000}s, ${session.checksExecuted} checks)."
-                session.copy(
+                val updated = session.copy(
                     sessionStatus = ObservationSessionStatus.COMPLETED.name,
                     endedAtMs = now,
                     accumulatedActiveMs = finalTotal,
                     lastActivity = line,
                     executionHistory = "$line\n${session.executionHistory}".take(2500)
-                ).also { localDb.observationSessionDao().upsert(it) }
+                )
+                localDb.observationSessionDao().upsert(updated)
+                updated to true
             }
         } catch (failure: IllegalArgumentException) {
             return Result.failure(failure)
         }
-        if (updated.sessionStatus == ObservationSessionStatus.COMPLETED.name &&
-            updated.endedAtMs != null
-        ) {
+        val updated = transition.first
+        if (transition.second) {
             scheduler.cancelPlatformWork(updated.platformId)
             val line = updated.lastActivity
             localDb.systemActivityDao().insert(
@@ -672,7 +670,7 @@ class OmegaAcquisitionCoordinator(
                     categoryId = updated.categoryId,
                     summary = line,
                     severity = ActivitySeverity.INFO.name,
-                    createdAtMs = updated.endedAtMs
+                    createdAtMs = updated.endedAtMs ?: System.currentTimeMillis()
                 )
             )
             auditCallback("OBSERVATION_SESSION_STOPPED", "SESSION", sessionId, "COMPLETED", line)
