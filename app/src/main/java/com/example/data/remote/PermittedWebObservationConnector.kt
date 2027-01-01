@@ -352,7 +352,7 @@ class PermittedWebObservationConnector(
         }
 
         // Normalized structural fingerprint for source-change detection
-        val normalizedStructure = html.replace(Regex("""\s+"""), " ").take(32_000)
+        val normalizedStructure = html.replace(Regex("""\s+"""), " ")
         val hash = sha256Hex(normalizedStructure)
         val changed = previousContentHash != null && previousContentHash != hash
 
@@ -413,15 +413,31 @@ class PermittedWebObservationConnector(
         val seen = HashSet<String>()
         for (i in 0 until input.length()) {
             val event = input.optJSONObject(i) ?: continue
-            val identity = event.optString("identifier").takeIf { it.isNotBlank() }
-                ?: listOf(
-                    event.optString("homeTeam"),
-                    event.optString("awayTeam"),
-                    event.optString("startDate")
-                ).joinToString("|").lowercase()
-            if (seen.add(identity)) output.put(event)
+            val sourceId = listOf("identifier", "@id", "eventId", "id")
+                .firstNotNullOfOrNull { key ->
+                    event.optString(key).trim().takeIf { it.isNotBlank() && it != "null" }
+                }
+            val home = extractTeamName(event.opt("homeTeam"))
+            val away = extractTeamName(event.opt("awayTeam"))
+            val kickoff = event.optString("startDate").trim()
+            val competition = event.optString("superEvent").trim()
+            // Without a source ID, only deduplicate when a kickoff is present.
+            // Same teams can play repeatedly in virtual formats; team names alone
+            // are not a safe event identity.
+            val identity = sourceId ?: if (home.isNotBlank() && away.isNotBlank() && kickoff.isNotBlank()) {
+                listOf(home, away, kickoff, competition).joinToString("|").lowercase()
+            } else {
+                null
+            }
+            if (identity == null || seen.add(identity)) output.put(event)
         }
         return output
+    }
+
+    private fun extractTeamName(value: Any?): String = when (value) {
+        is JSONObject -> value.optString("name").trim()
+        is String -> value.trim()
+        else -> ""
     }
 
     private fun collectSportsEventsFromJsonLd(rawJson: String, target: JSONArray) {
@@ -504,8 +520,18 @@ class PermittedWebObservationConnector(
         ).containsMatchIn(virtualEvidence)
         if (!isExplicitlyVirtual) return false
 
-        val hasTeams = obj.has("homeTeam") && obj.has("awayTeam")
-        val hasName = obj.optString("name").contains(" vs ", ignoreCase = true)
-        return hasTeams || hasName
+        val homeFromObject = extractTeamName(obj.opt("homeTeam"))
+        val awayFromObject = extractTeamName(obj.opt("awayTeam"))
+        val nameMatch = Regex("""^\\s*(.+?)\\s+(?:vs?\\.?|v)\\s+(.+?)\\s*$""", RegexOption.IGNORE_CASE)
+            .find(obj.optString("name"))
+        val home = homeFromObject.ifBlank { nameMatch?.groupValues?.getOrNull(1).orEmpty().trim() }
+        val away = awayFromObject.ifBlank { nameMatch?.groupValues?.getOrNull(2).orEmpty().trim() }
+        val normalizedHome = home.lowercase().replace(Regex("""[^a-z0-9]"""), "")
+        val normalizedAway = away.lowercase().replace(Regex("""[^a-z0-9]"""), "")
+        // Presence of empty JSON-LD properties is not proof of a real event.
+        // Both distinct teams must be identifiable before the page is DATA_VERIFIED.
+        return home.isNotBlank() && away.isNotBlank() &&
+            normalizedHome.isNotBlank() && normalizedAway.isNotBlank() &&
+            normalizedHome != normalizedAway
     }
 }
