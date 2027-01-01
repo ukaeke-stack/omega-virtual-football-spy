@@ -174,23 +174,21 @@ class SourceUrlValidator(
             // Only globally routable IPv6 unicast space (2000::/3) is accepted.
             if ((b0 and 0xE0) != 0x20) return true
             if (b0 == 0x20 && b1 == 0x01 &&
+                (bytes[2].toInt() and 0xFF) <= 0x01
+            ) return true // 2001::/23 IETF special-purpose assignments
+            if (b0 == 0x20 && b1 == 0x02) return true // 2002::/16 6to4 transition space
+            if (b0 == 0x20 && b1 == 0x01 &&
                 (bytes[2].toInt() and 0xFF) == 0x0D &&
                 (bytes[3].toInt() and 0xFF) == 0xB8
             ) return true // Documentation prefix 2001:db8::/32
             if ((b0 and 0xFE) == 0xFC) return true // fc00::/7 ULA
             if (b0 == 0xFE && (b1 and 0xC0) == 0x80) return true // fe80::/10
-            // IPv4-mapped IPv6 ::ffff:a.b.c.d
+            // Reject IPv4-mapped IPv6 entirely. Their embedded IPv4 address can
+            // otherwise bypass incomplete IPv4 special-purpose range checks.
             val isMappedV4 = (0..9).all { bytes[it].toInt() == 0 } &&
                 (bytes[10].toInt() and 0xFF) == 0xFF &&
                 (bytes[11].toInt() and 0xFF) == 0xFF
-            if (isMappedV4) {
-                val a = bytes[12].toInt() and 0xFF
-                val b = bytes[13].toInt() and 0xFF
-                if (a == 0 || a == 10 || a == 127 || (a == 100 && b in 64..127) ||
-                    (a == 169 && b == 254) || (a == 172 && b in 16..31) ||
-                    (a == 192 && b == 168) || a >= 224
-                ) return true
-            }
+            if (isMappedV4) return true
         }
         return addr is Inet4Address && addr.hostAddress == "169.254.169.254"
     }
