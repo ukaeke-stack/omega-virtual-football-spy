@@ -234,6 +234,27 @@ interface AcquisitionTaskHistoryDao {
         SET task_status = :status,
             execution_summary = :summary,
             error_message = :errorMessage,
+            attempt_count = MAX(attempt_count, :attemptCount)
+        WHERE task_id = :taskId
+          AND completed_at_ms IS NULL
+          AND (task_status != :status
+               OR execution_summary != :summary
+               OR COALESCE(error_message, '') != COALESCE(:errorMessage, '')
+               OR attempt_count < :attemptCount)
+    """)
+    suspend fun updatePendingTaskState(
+        taskId: String,
+        status: String,
+        summary: String,
+        errorMessage: String?,
+        attemptCount: Int
+    ): Int
+
+    @Query("""
+        UPDATE acquisition_task_history
+        SET task_status = :status,
+            execution_summary = :summary,
+            error_message = :errorMessage,
             completed_at_ms = :completedAtMs
         WHERE task_id = :taskId AND completed_at_ms IS NULL
     """)
