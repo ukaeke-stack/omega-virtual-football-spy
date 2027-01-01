@@ -45,10 +45,35 @@ class OmegaConnectionCheckWorker(
         val platform = db.platformDao().getById(platformId) ?: return Result.failure()
         val now = System.currentTimeMillis()
 
+        // Reuse the pending task row across retries. A later periodic execution
+        // receives a new row once its previous execution has a completion time.
+        val pendingTask = db.acquisitionTaskHistoryDao().getPendingForWorkRequest(id.toString())
+        val taskId = pendingTask?.taskId ?: "task-${UUID.randomUUID().toString().take(10)}"
+        db.acquisitionTaskHistoryDao().upsert(
+            (pendingTask ?: AcquisitionTaskHistoryEntity(
+                taskId = taskId,
+                workRequestId = id.toString(),
+                uniqueWorkName = uniqueWorkName,
+                platformId = platformId,
+                sessionId = sessionId,
+                triggerType = triggerType,
+                taskStatus = AcquisitionTaskStatus.RUNNING.name,
+                attemptCount = runAttemptCount + 1,
+                executionSummary = "Acquisition worker started.",
+                scheduledAtMs = now
+            )).copy(
+                taskStatus = AcquisitionTaskStatus.RUNNING.name,
+                attemptCount = runAttemptCount + 1,
+                executionSummary = "Acquisition worker attempt ${runAttemptCount + 1} started.",
+                errorMessage = null,
+                completedAtMs = null
+            )
+        )
+
         if (!platform.isEnabled) {
             db.acquisitionTaskHistoryDao().upsert(
                 AcquisitionTaskHistoryEntity(
-                    taskId = "task-${UUID.randomUUID().toString().take(10)}",
+                    taskId = taskId,
                     workRequestId = id.toString(),
                     uniqueWorkName = uniqueWorkName,
                     platformId = platformId,
@@ -70,7 +95,7 @@ class OmegaConnectionCheckWorker(
             // continue as an unscoped acquisition or create orphaned session history.
             db.acquisitionTaskHistoryDao().upsert(
                 AcquisitionTaskHistoryEntity(
-                    taskId = "task-${UUID.randomUUID().toString().take(10)}",
+                    taskId = taskId,
                     workRequestId = id.toString(),
                     uniqueWorkName = uniqueWorkName,
                     platformId = platformId,
@@ -88,13 +113,13 @@ class OmegaConnectionCheckWorker(
         if (session != null && session.sessionStatus == ObservationSessionStatus.PAUSED.name) {
             db.acquisitionTaskHistoryDao().upsert(
                 AcquisitionTaskHistoryEntity(
-                    taskId = "task-${UUID.randomUUID().toString().take(10)}",
+                    taskId = taskId,
                     workRequestId = id.toString(),
                     uniqueWorkName = uniqueWorkName,
                     platformId = platformId,
                     sessionId = sessionId,
                     triggerType = triggerType,
-                    taskStatus = AcquisitionTaskStatus.SUCCEEDED.name,
+                    taskStatus = AcquisitionTaskStatus.CANCELLED.name,
                     attemptCount = runAttemptCount + 1,
                     executionSummary = "Skipped ${platform.name} check because observation session ${session.sessionId} is PAUSED.",
                     scheduledAtMs = now,
@@ -107,6 +132,21 @@ class OmegaConnectionCheckWorker(
             (session.sessionStatus == ObservationSessionStatus.COMPLETED.name ||
                 session.sessionStatus == ObservationSessionStatus.CANCELLED.name)
         ) {
+            db.acquisitionTaskHistoryDao().upsert(
+                AcquisitionTaskHistoryEntity(
+                    taskId = taskId,
+                    workRequestId = id.toString(),
+                    uniqueWorkName = uniqueWorkName,
+                    platformId = platformId,
+                    sessionId = sessionId,
+                    triggerType = triggerType,
+                    taskStatus = AcquisitionTaskStatus.CANCELLED.name,
+                    attemptCount = runAttemptCount + 1,
+                    executionSummary = "Skipped stale work for terminal session ${session.sessionId}.",
+                    scheduledAtMs = now,
+                    completedAtMs = now
+                )
+            )
             return Result.success()
         }
 
@@ -138,6 +178,21 @@ class OmegaConnectionCheckWorker(
         }
 
         if (isStopped) {
+            db.acquisitionTaskHistoryDao().upsert(
+                AcquisitionTaskHistoryEntity(
+                    taskId = taskId,
+                    workRequestId = id.toString(),
+                    uniqueWorkName = uniqueWorkName,
+                    platformId = platformId,
+                    sessionId = sessionId,
+                    triggerType = triggerType,
+                    taskStatus = AcquisitionTaskStatus.CANCELLED.name,
+                    attemptCount = runAttemptCount + 1,
+                    executionSummary = "Acquisition worker was stopped before result persistence.",
+                    scheduledAtMs = now,
+                    completedAtMs = System.currentTimeMillis()
+                )
+            )
             return Result.success()
         }
 
@@ -149,7 +204,7 @@ class OmegaConnectionCheckWorker(
             if (latestSession == null || latestSession.sessionStatus != ObservationSessionStatus.ACTIVE.name) {
                 db.acquisitionTaskHistoryDao().upsert(
                     AcquisitionTaskHistoryEntity(
-                        taskId = "task-${UUID.randomUUID().toString().take(10)}",
+                        taskId = taskId,
                         workRequestId = id.toString(),
                         uniqueWorkName = uniqueWorkName,
                         platformId = platformId,
@@ -177,12 +232,13 @@ class OmegaConnectionCheckWorker(
                 triggerType = triggerType,
                 uniqueWorkName = uniqueWorkName,
                 workId = id.toString(),
+                taskId = taskId,
                 attemptNumber = runAttemptCount + 1
             )
         } catch (inactive: InactiveObservationSessionException) {
             db.acquisitionTaskHistoryDao().upsert(
                 AcquisitionTaskHistoryEntity(
-                    taskId = "task-${UUID.randomUUID().toString().take(10)}",
+                    taskId = taskId,
                     workRequestId = id.toString(),
                     uniqueWorkName = uniqueWorkName,
                     platformId = platformId,
@@ -223,6 +279,7 @@ class OmegaConnectionCheckWorker(
         triggerType: String,
         uniqueWorkName: String,
         workId: String,
+        taskId: String,
         attemptNumber: Int
     ) {
         val now = System.currentTimeMillis()
@@ -393,7 +450,7 @@ class OmegaConnectionCheckWorker(
 
         db.acquisitionTaskHistoryDao().upsert(
             AcquisitionTaskHistoryEntity(
-                taskId = "task-${UUID.randomUUID().toString().take(10)}",
+                taskId = taskId,
                 workRequestId = workId,
                 uniqueWorkName = uniqueWorkName,
                 platformId = platformId,
