@@ -800,7 +800,7 @@ class OmegaAcquisitionCoordinator(
             val verified = acceptedEventCount > 0
             val updatedPlatform = platform.copy(
                 connectionStatus = if (verified) PlatformConnectionStatus.DATA_VERIFIED.name
-                    else PlatformConnectionStatus.HTTP_REACHABLE.name,
+                    else platform.connectionStatus,
                 lastSuccessfulObservationMs = if (verified) now else platform.lastSuccessfulObservationMs,
                 lastAttemptedObservationMs = now,
                 dataAvailability = if (verified) "MANUAL_IMPORT_VERIFIED" else "MANUAL_IMPORT_REVIEW_REQUIRED",
