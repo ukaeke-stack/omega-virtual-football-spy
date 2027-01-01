@@ -91,6 +91,20 @@ class Phase11SecurityReliabilityTest {
             blockedMixedAnswer = true
         }
         assertTrue("Mixed public/private DNS answers must be rejected", blockedMixedAnswer)
+
+        assertFalse("Carrier-grade NAT literal must be rejected", validator.validateRequired("https://100.64.0.1/feed").isValid)
+        assertFalse("IETF special-purpose IPv4 block must be rejected", validator.validateRequired("https://192.0.1.1/feed").isValid)
+        val specialRangeDns = object : okhttp3.Dns {
+            override fun lookup(hostname: String): List<java.net.InetAddress> =
+                listOf(java.net.InetAddress.getByName("100.64.0.1"))
+        }
+        var blockedSpecialRange = false
+        try {
+            validator.safeDns(specialRangeDns).lookup("special-range.example")
+        } catch (_: java.net.UnknownHostException) {
+            blockedSpecialRange = true
+        }
+        assertTrue("DNS policy must reject carrier-grade NAT answers", blockedSpecialRange)
     }
 
     private suspend fun seedBasics(db: OmegaDatabase) {
