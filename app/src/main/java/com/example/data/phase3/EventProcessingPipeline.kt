@@ -364,15 +364,12 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
                     if (simulateFailureAfterFirstInsert && index == 0) {
                         throw IllegalStateException("Simulated database failure mid-transaction for rollback verification.")
                     }
-                } catch (e: IllegalStateException) {
-                    if (simulateFailureAfterFirstInsert && e.message?.contains("Simulated database failure") == true) {
-                        throw e
-                    }
+                } catch (e: IllegalArgumentException) {
+                    // Only classify input/normalization argument failures as rejected records.
+                    // Room/SQLite and other persistence failures must escape this loop so
+                    // withTransaction rolls back the entire processing batch.
                     rejectedCount++
-                    errors.add("Item ${index + 1}: ${e.localizedMessage ?: "Normalization error"}")
-                } catch (e: Exception) {
-                    rejectedCount++
-                    errors.add("Item ${index + 1}: ${e.localizedMessage ?: "Normalization error"}")
+                    errors.add("Item ${index + 1}: ${e.localizedMessage ?: "Invalid event data"}")
                 }
             }
 
