@@ -545,7 +545,14 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
                         candidateEvent.awayScore == null ||
                         candidateEvent.eventStatusNormalized == com.example.data.model.StandardEventStatus.UNKNOWN.name
                     val nextVerStatus = if (hasMissingOptional) EventVerificationStatus.PARTIALLY_VERIFIED else EventVerificationStatus.VERIFIED
-                    db.normalizedEventDao().upsert(candidateEvent.copy(verificationStatus = nextVerStatus.name, updatedAtMs = now))
+                    val reviewedCandidate = candidateEvent.copy(
+                        verificationStatus = nextVerStatus.name,
+                        updatedAtMs = now
+                    )
+                    db.normalizedEventDao().upsert(reviewedCandidate)
+                    // Keep the append-only historical vault aligned with this
+                    // verification transition, not only the mutable current row.
+                    HistoricalVaultManager.archiveNormalizedEvent(db, reviewedCandidate)
                     db.eventVerificationRecordDao().insert(
                         EventVerificationRecordEntity(
                             verificationId = "ver-${UUID.randomUUID().toString().take(10)}",
