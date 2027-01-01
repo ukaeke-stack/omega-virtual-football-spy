@@ -192,13 +192,15 @@ class OmegaConnectionCheckWorker(
                     observedAtMs = now
                 )
                 phase3Note = " | Phase 3 normalized ${proc.recordsNormalized}/${proc.recordsReceived} (${proc.recordsVerified} verified, ${proc.recordsDuplicated} dup)"
-                if (proc.recordsNormalized == 0) {
+                val acceptedEventCount = proc.recordsVerified +
+                    proc.recordsPartiallyVerified + proc.recordsDuplicated
+                if (acceptedEventCount == 0) {
                     persistedOutcome = outcome.copy(
                         resultingStatus = PlatformConnectionStatus.HTTP_REACHABLE,
                         relevantDataRetrieved = false,
                         validationPassed = false,
-                        message = "${outcome.message} No event passed Phase 3 normalization; source data remains unverified.",
-                        failureReason = proc.errorSummary ?: "No events passed Phase 3 normalization."
+                        message = "${outcome.message} No event passed Phase 3 verification; source data remains unverified.",
+                        failureReason = proc.errorSummary ?: "No events passed Phase 3 verification."
                     )
                 }
             }
