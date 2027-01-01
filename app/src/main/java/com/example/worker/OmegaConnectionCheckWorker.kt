@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import androidx.work.WorkManager
+import androidx.room.withTransaction
 import com.example.data.local.AcquisitionTaskHistoryEntity
 import com.example.data.local.ConnectionTestHistoryEntity
 import com.example.data.local.OmegaDatabase
@@ -291,8 +292,9 @@ class OmegaConnectionCheckWorker(
         taskScheduledAtMs: Long,
         attemptNumber: Int
     ) {
+        db.withTransaction {
         val now = System.currentTimeMillis()
-        val platform = db.platformDao().getById(platformId) ?: return
+        val platform = db.platformDao().getById(platformId) ?: return@withTransaction
         val method = IntegrationMethod.fromRaw(config.integrationMethod.ifBlank { platform.integrationType })
         val activeSession = if (sessionId != null) {
             db.observationSessionDao().getById(sessionId)
@@ -484,6 +486,7 @@ class OmegaConnectionCheckWorker(
                 createdAtMs = now
             )
         )
+        }
     }
 
     private fun shouldVerifyData(config: SourceConfigEntity, platformEndpointUrl: String): Boolean {
