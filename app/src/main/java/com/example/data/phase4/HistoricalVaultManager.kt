@@ -208,6 +208,9 @@ object HistoricalVaultManager {
     }
 
     suspend fun runIntegrityCheck(db: OmegaDatabase): HistoricalIntegrityReportEntity {
+        // Keep all counts, pages and observation chronology in one read/write
+        // transaction so concurrent acquisitions cannot produce a mixed-time report.
+        return db.withTransaction {
         val now = System.currentTimeMillis()
         val totalChecked = db.historicalEventRecordDao().getTotalCount()
         val groupedCounts = db.historicalObservationDao().getObservationCountsGrouped()
@@ -271,7 +274,8 @@ object HistoricalVaultManager {
             generatedAtMs = now
         )
         db.historicalIntegrityReportDao().insert(report)
-        return report
+        report
+        }
     }
 
     suspend fun exportHistoricalData(
