@@ -107,7 +107,7 @@ class OmegaWorkManagerTest {
     }
 
     @Test
-    fun `scheduler prevents duplicate periodic and one-time work and cancels cleanly`() {
+    fun `scheduler prevents duplicate periodic and one-time work and cancels cleanly`() = runBlocking {
         val scheduler = OmegaWorkScheduler(context)
         val wm = WorkManager.getInstance(context)
 
