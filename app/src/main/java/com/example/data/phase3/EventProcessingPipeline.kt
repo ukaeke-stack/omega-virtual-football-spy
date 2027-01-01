@@ -7,6 +7,7 @@ import com.example.data.local.EventProcessingHistoryEntity
 import com.example.data.local.EventVerificationRecordEntity
 import com.example.data.local.NormalizedEventEntity
 import com.example.data.local.OmegaDatabase
+import com.example.data.model.ObservationSessionStatus
 import com.example.data.local.SourceEventMappingEntity
 import com.example.data.local.SystemActivityEntity
 import com.example.data.model.ActivitySeverity
@@ -19,6 +20,8 @@ import com.example.data.phase4.HistoricalVaultManager
 import com.example.data.remote.ValidatedImportRow
 import java.util.UUID
 import org.json.JSONArray
+
+class InactiveObservationSessionException(message: String) : IllegalStateException(message)
 
 data class ProcessingPipelineResult(
     val processingId: String,
@@ -120,6 +123,20 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
         val processingId = "proc-${UUID.randomUUID().toString().take(10)}"
 
         return db.withTransaction {
+            // A session-scoped acquisition is valid only while its session is ACTIVE.
+            // Check inside the same transaction as event + vault writes so cancellation
+            // and persistence have a deterministic database ordering.
+            if (sessionId != null) {
+                val session = db.observationSessionDao().getById(sessionId)
+                if (session == null ||
+                    session.platformId != platformId ||
+                    session.sessionStatus != ObservationSessionStatus.ACTIVE.name
+                ) {
+                    throw InactiveObservationSessionException(
+                        "Observation session $sessionId is missing, belongs to another platform, or is not ACTIVE."
+                    )
+                }
+            }
             val knownPlatforms = db.platformDao().getAll().associateBy { it.platformId }
             val categoryEventsCache = mutableMapOf<String, MutableList<NormalizedEventEntity>>()
 
