@@ -50,7 +50,8 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
         rawPayload: String,
         sourceReference: String,
         defaultCategoryId: String? = VirtualCategory.SCHEDULED_VIRTUAL.id,
-        observedAtMs: Long = System.currentTimeMillis()
+        observedAtMs: Long = System.currentTimeMillis(),
+        sessionId: String? = null
     ): ProcessingPipelineResult {
         val identified = when (IntegrationMethod.fromRaw(acquisitionMethod)) {
             IntegrationMethod.PERMITTED_WEB_OBSERVATION ->
@@ -76,7 +77,8 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
             categoryIdHint = defaultCategoryId,
             acquisitionMethod = acquisitionMethod,
             sourceReference = sourceReference,
-            identifiedEvents = identified
+            identifiedEvents = identified,
+            sessionId = sessionId
         )
     }
 
@@ -111,7 +113,8 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
         acquisitionMethod: String,
         sourceReference: String,
         identifiedEvents: List<IdentifiedEvent>,
-        simulateFailureAfterFirstInsert: Boolean = false
+        simulateFailureAfterFirstInsert: Boolean = false,
+        sessionId: String? = null
     ): ProcessingPipelineResult {
         val startedAt = System.currentTimeMillis()
         val processingId = "proc-${UUID.randomUUID().toString().take(10)}"
@@ -232,7 +235,7 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
                                     updatedAtMs = now
                                 )
                                 db.normalizedEventDao().upsert(updatedEntity)
-                                HistoricalVaultManager.archiveNormalizedEvent(db, updatedEntity)
+                                HistoricalVaultManager.archiveNormalizedEvent(db, updatedEntity, sessionId)
                                 val idx = categoryList.indexOfFirst { it.normalizedEventId == existingId }
                                 if (idx >= 0) categoryList[idx] = updatedEntity
 
@@ -322,7 +325,7 @@ class EventProcessingPipeline(private val db: OmegaDatabase) {
                             )
                             db.normalizedEventDao().upsert(entity)
                             if (verification.status != EventVerificationStatus.REJECTED) {
-                                HistoricalVaultManager.archiveNormalizedEvent(db, entity)
+                                HistoricalVaultManager.archiveNormalizedEvent(db, entity, sessionId)
                             }
                             categoryList.add(entity)
 
