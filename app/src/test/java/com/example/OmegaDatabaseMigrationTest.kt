@@ -38,6 +38,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -47,6 +48,11 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class OmegaDatabaseMigrationTest {
+
+    @Before
+    fun resetDatabase() {
+        OmegaDatabase.resetForTests(ApplicationProvider.getApplicationContext())
+    }
 
     @get:Rule
     val composeRule = createComposeRule()
