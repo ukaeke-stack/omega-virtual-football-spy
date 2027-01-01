@@ -22,6 +22,7 @@ import com.example.data.remote.PlatformConnectorTester
 import com.example.data.security.SourceUrlValidator
 import com.example.worker.OmegaConnectionCheckWorker
 import com.example.worker.OmegaWorkScheduler
+import com.example.worker.OmegaTaskHistoryRecoveryWorker
 import com.example.worker.reconcilePendingAcquisitionTasks
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -205,6 +206,36 @@ class OmegaWorkManagerTest {
         scheduler.cancelPlatformWork("sportybet")
         val afterCancel = wm.getWorkInfosForUniqueWork(OmegaWorkScheduler.periodicWorkName("sportybet")).get()
         assertEquals(WorkInfo.State.CANCELLED, afterCancel.first().state)
+    }
+
+    @Test
+    fun `startup recovery worker reconciles cancelled WorkManager task history`() = runBlocking {
+        val db = OmegaDatabase.getInstance(context)
+        val wm = WorkManager.getInstance(context)
+        val request = OneTimeWorkRequestBuilder<OmegaConnectionCheckWorker>()
+            .setInitialDelay(1, TimeUnit.DAYS)
+            .build()
+        wm.enqueue(request).result.get()
+        db.acquisitionTaskHistoryDao().upsert(
+            AcquisitionTaskHistoryEntity(
+                taskId = "task-startup-recovery",
+                workRequestId = request.id.toString(),
+                uniqueWorkName = "omega_once_startup_recovery",
+                platformId = "sportybet",
+                triggerType = "ONE_TIME",
+                taskStatus = AcquisitionTaskStatus.RUNNING.name,
+                attemptCount = 1,
+                executionSummary = "Unfinished before app restart.",
+                scheduledAtMs = 100L
+            )
+        )
+        wm.cancelWorkById(request.id).result.get()
+
+        val recovery = TestListenableWorkerBuilder<OmegaTaskHistoryRecoveryWorker>(context).build()
+        assertEquals(ListenableWorker.Result.success(), recovery.doWork())
+        val recovered = db.acquisitionTaskHistoryDao().getForWorkRequest(request.id.toString()).single()
+        assertEquals(AcquisitionTaskStatus.CANCELLED.name, recovered.taskStatus)
+        assertTrue(recovered.completedAtMs != null)
     }
 
     @Test
